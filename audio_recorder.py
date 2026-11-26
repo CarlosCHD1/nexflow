@@ -169,7 +169,7 @@ class _SingleDeviceStream:
         arr = np.array(self.rms_history, dtype=np.float32)
         p88 = float(np.percentile(arr, 88))
         p20 = float(np.percentile(arr, 20))
-        active_frames = int(np.sum(arr > max(0.004, p20 * 1.8)))
+        active_frames = int(np.sum(arr > max(0.00045, p20 * 1.75)))
         activity_bonus = min(1.35, 1.0 + (active_frames / max(1, len(self.rms_history))) * 0.5)
         # Bônus leve para microfones dedicados principais (não-webcam / não-mixer mudo)
         name_lower = self.dev_name.lower()
@@ -234,7 +234,7 @@ def _enhance_speech_dsp(audio_float32: np.ndarray, sample_rate: int, is_dictatio
             frame_rms = np.sqrt(np.mean(framed * framed, axis=1))
             peak_rms = float(np.max(frame_rms))
             noise_floor = float(np.percentile(frame_rms, 15))
-            thresh = max(0.0025, min(peak_rms * 0.12, noise_floor * 2.2))
+            thresh = max(0.00038, min(peak_rms * 0.14, noise_floor * 2.0))
             voice_indices = np.where(frame_rms >= thresh)[0]
             if voice_indices.size > 0:
                 pad_frames = 7  # 140ms de folga antes e depois da voz
@@ -248,9 +248,9 @@ def _enhance_speech_dsp(audio_float32: np.ndarray, sample_rate: int, is_dictatio
     # 4. Normalização dinâmica inteligente com proteção contra clipping (Soft-Limiter)
     peak = float(np.max(np.abs(x))) if x.size > 0 else 0.0
     if is_dictation:
-        if 0.0012 < peak < 0.78:
+        if 0.00025 < peak < 0.78:
             # Amplifica vozes baixas/médias para faixa ideal do Whisper (-1.5 dBFS)
-            target_gain = min(14.0, 0.84 / peak)
+            target_gain = min(22.0, 0.84 / peak)
             x = x * target_gain
             # Soft-clipping suave caso algum pico isolado ultrapasse 0.92
             x = np.tanh(x * 1.05) * 0.94
@@ -287,9 +287,12 @@ class AudioRecorder:
         self._best_pcm_bytes: bytes = b""
         self._start_time: float = 0.0
         self._preferred_auto_dev_id: Optional[int] = None
+        self._rolling_peak_rms: float = 0.006
+        self._ambient_noise_rms: float = 0.00030
+        self._bar_phases: List[float] = [i * 0.7 for i in range(9)]
         self.current_level: float = 0.0
         self.peak_level: float = 0.0
-        self.waveform_bars: List[float] = [0.08] * 9
+        self.waveform_bars: List[float] = [0.06] * 9
         self.active_mic_name: str = ""
 
     def start(
@@ -421,7 +424,7 @@ class AudioRecorder:
             self.is_recording = False
             return
 
-        noise_floor = 0.0028
+        noise_floor = 0.00030
         has_spoken = False
         speech_frames = 0
         last_voice_time = time.perf_counter()
@@ -450,14 +453,15 @@ class AudioRecorder:
                     now = time.perf_counter()
                     elapsed_total = now - self._start_time
 
-                    if elapsed_total < 0.22 and not has_spoken:
-                        noise_floor = max(0.0018, min(0.015, 0.72 * noise_floor + 0.28 * best_slice_rms))
+                    if elapsed_total < 0.18 and not has_spoken:
+                        noise_floor = max(0.00018, min(0.0040, 0.70 * noise_floor + 0.30 * best_slice_rms))
+                        self._ambient_noise_rms = noise_floor
 
-                    voice_threshold = max(0.0045, noise_floor * 2.2)
+                    voice_threshold = max(0.00055, noise_floor * 2.1)
                     if best_slice_rms >= voice_threshold:
                         speech_frames += 1
                         last_voice_time = now
-                        if speech_frames >= 3:  # ~90ms de voz real
+                        if speech_frames >= 2:  # ~60ms de voz real
                             has_spoken = True
                     else:
                         if (
@@ -493,35 +497,62 @@ class AudioRecorder:
                 return
             arr = arr - float(np.mean(arr))
             rms = float(np.sqrt(np.mean(arr * arr)))
-            norm_level = min(1.0, pow(rms * 11.5, 0.62))
-            # Ataque rápido (0.72) e queda orgânica (0.28) para resposta visual imediata à voz
-            if norm_level > self.current_level:
-                self.current_level = 0.72 * norm_level + 0.28 * self.current_level
-            else:
-                self.current_level = 0.35 * norm_level + 0.65 * self.current_level
 
-            self.peak_level = max(self.current_level, self.peak_level * 0.92)
+            # Controle Automático de Ganho Visual Ultra-Sensível (AGC):
+            # Calibrado para o piso real do Fifine Microphone (~0.00023 em silêncio),
+            # garantindo que qualquer fala (mesmo suave, a partir de 0.00042) movimente as barras com vigor!
+            noise_gate = max(0.00038, min(0.0022, self._ambient_noise_rms * 1.65))
+            if rms > noise_gate:
+                self._rolling_peak_rms = max(rms, self._rolling_peak_rms * 0.94 + rms * 0.06)
+                self._rolling_peak_rms = max(0.0020, min(0.18, self._rolling_peak_rms))
+                denom = max(0.0010, (self._rolling_peak_rms - noise_gate) * 0.65)
+                rel_rms = min(1.0, max(0.0, (rms - noise_gate) / denom))
+                norm_level = min(1.0, max(0.28, pow(rel_rms, 0.48) * 1.15))
+            else:
+                self._rolling_peak_rms = max(0.0022, self._rolling_peak_rms * 0.985)
+                norm_level = 0.0
+
+            if norm_level > self.current_level:
+                self.current_level = 0.78 * norm_level + 0.22 * self.current_level
+            else:
+                self.current_level = 0.32 * norm_level + 0.68 * self.current_level
+
+            self.peak_level = max(self.current_level, self.peak_level * 0.90)
 
             if arr.size >= 64:
+                # Combina envelope temporal de 9 fatias do chunk + espectro FFT vocal
+                # Isso garante que CADA sílaba falada gere movimento vivo e distinto nas 9 barras!
+                time_slices = np.array_split(np.abs(arr), 9)
+                slice_peaks = [float(np.mean(s)) if s.size > 0 else 0.0 for s in time_slices]
+                max_sp = max(slice_peaks) if slice_peaks else 0.001
+
                 windowed = arr * np.hanning(arr.size)
                 fft_mag = np.abs(np.fft.rfft(windowed))
-                # Faixa vocal principal (~100 Hz a ~4200 Hz) dividida em 9 bandas harmônicas
-                max_bin = min(len(fft_mag), max(18, int(len(fft_mag) * 0.55)))
+                max_bin = min(len(fft_mag), max(18, int(len(fft_mag) * 0.45)))
                 bands = np.array_split(fft_mag[1:max_bin], 9)
+                band_vals = [float(np.mean(b)) if b.size > 0 else 0.0 for b in bands]
+                max_bv = max(band_vals) if band_vals else 0.001
+
+                # Perfil simétrico (centro mais forte, pontas elegantes)
+                envelope_weights = [0.58, 0.76, 0.94, 1.10, 1.22, 1.10, 0.94, 0.76, 0.58]
                 new_bars = []
-                # Perfil simétrico orgânico com foco nos harmônicos centrais da voz
-                weights = [0.72, 0.92, 1.15, 1.35, 1.50, 1.35, 1.15, 0.92, 0.72]
-                for b, w in zip(bands, weights):
-                    val = float(np.mean(b)) if b.size > 0 else 0.0
-                    bar_h = min(1.0, max(0.08, pow(val * 0.72 * w, 0.58)))
-                    new_bars.append(bar_h)
+
+                for i in range(9):
+                    if norm_level <= 0.03:
+                        new_bars.append(0.06)
+                    else:
+                        t_comp = (slice_peaks[i] / max(0.0005, max_sp)) if max_sp > 0 else 0.0
+                        f_comp = (band_vals[i] / max(0.001, max_bv)) if max_bv > 0 else 0.0
+                        mix = (0.55 * t_comp + 0.45 * f_comp) * norm_level * envelope_weights[i]
+                        bar_h = min(1.0, max(0.08, pow(max(0.0, mix), 0.62)))
+                        new_bars.append(bar_h)
 
                 updated = []
                 for nb, ob in zip(new_bars, self.waveform_bars):
                     if nb >= ob:
-                        updated.append(0.75 * nb + 0.25 * ob)  # Subida rápida no ataque da sílaba
+                        updated.append(0.80 * nb + 0.20 * ob)
                     else:
-                        updated.append(0.38 * nb + 0.62 * ob)  # Retorno elástico suave
+                        updated.append(0.38 * nb + 0.62 * ob)
                 self.waveform_bars = updated
         except Exception:
             pass

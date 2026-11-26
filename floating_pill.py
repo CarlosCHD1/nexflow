@@ -6,7 +6,7 @@ import time
 import tkinter as tk
 from typing import Callable, List, Optional, Tuple
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 from platform_adapter import apply_pill_window_styles, is_windows
 from config import get_resource_path
@@ -74,11 +74,19 @@ def _lerp_color(c1: Tuple[int, int, int], c2: Tuple[int, int, int], t: float) ->
 
 class FloatingPillOverlay:
     """
-    Pílula Flutuante Obsidian Glass Pro (60 FPS + True Per-Pixel Alpha DWM no Windows).
-    - Acabamento translúcido multicamada com brilho especular, halo reativo à voz e ondas harmônicas fluidas.
-    - Física de molas suaves na transição entre repouso e fala.
-    - Configurada com WS_EX_NOACTIVATE para nunca roubar o foco do cursor.
+    Pílula Flutuante Nexbrand Edition (Preto Grafite, Laranja Vivo e Bege Clarinho).
+    - 60 FPS com DWM Per-Pixel Alpha (32-bit RGBA) e supersampling 3x.
+    - Barras de ondas ultra-reativas à voz: permanecem mínimas em silêncio e dançam com
+      alta amplitude em Laranja Vivo -> Bege Clarinho a cada sílaba falada.
     """
+
+    # Paleta Oficial Nexbrand
+    GRAPHITE_DARK = (18, 18, 17)       # #121211 Preto Grafite Profundo
+    GRAPHITE_BORDER = (48, 46, 42)     # #302E2A Borda Grafite
+    ORANGE_VIVID = (255, 90, 31)       # #FF5A1F Laranja Vivo Nexbrand
+    ORANGE_WARM = (255, 132, 75)       # #FF844B Laranja Quente
+    CREAM_LIGHT = (245, 240, 230)      # #F5F0E6 Bege Clarinho
+    CREAM_MUTED = (168, 162, 150)      # #A8A296 Bege Acinzentado
 
     def __init__(
         self,
@@ -93,9 +101,11 @@ class FloatingPillOverlay:
         initial_y: Optional[int] = None,
         hotkey_label: str = "Control (Ctrl)",
         visibility_mode: str = "always",
+        get_voice_level: Optional[Callable[[], float]] = None,
     ):
         self.root = root
         self.get_waveform_bars = get_waveform_bars
+        self.get_voice_level = get_voice_level
         self.get_recording_duration = get_recording_duration
         self.on_open_settings = on_open_settings
         self.on_stop_clicked = on_stop_clicked
@@ -106,15 +116,13 @@ class FloatingPillOverlay:
         self.visibility_mode = visibility_mode
         self.tool_enabled = True
 
-        # Estados: "idle", "recording_hold", "recording_locked", "recording_audio", "processing", "done", "cancelled"
         self.state = "idle"
         self.status_text = ""
         self._anim_phase = 0.0
         self._state_until = 0.0
 
-        # Variáveis de física de animação a 60 FPS
-        self._expand_prog = 0.0       # 0.0 (idle compacto) -> 1.0 (gravando expandido)
-        self._smooth_bars = [0.10] * 9
+        self._expand_prog = 0.0
+        self._smooth_bars = [0.06] * 9
         self._voice_energy = 0.0
         self._ripple_phase = 0.0
 
@@ -123,8 +131,8 @@ class FloatingPillOverlay:
             logo_p = get_resource_path(os.path.join("assets", "icon_32.png"))
             if logo_p.exists():
                 self.logo_img = Image.open(str(logo_p)).convert("RGBA")
-        except Exception as e:
-            print(f"[Pill] Aviso ao carregar logo da pílula: {e}")
+        except Exception:
+            pass
 
         self._timer_font = None
         try:
@@ -139,9 +147,8 @@ class FloatingPillOverlay:
         self.win.withdraw()
         self.win.overrideredirect(True)
 
-        # Dimensões com margem para o halo luminoso externo (True Alpha)
-        self.width = 58
-        self.height = 176
+        self.width = 62
+        self.height = 178
         self.canvas = tk.Canvas(
             self.win,
             width=self.width,
@@ -193,7 +200,6 @@ class FloatingPillOverlay:
                 get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
                 set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
                 style = get_long(self._hwnd, -20)
-                # WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
                 new_style = style | 0x00080000 | 0x00000008 | 0x00000080 | 0x08000000
                 set_long(self._hwnd, -20, new_style)
                 self._use_layered_dwm = True
@@ -275,7 +281,7 @@ class FloatingPillOverlay:
         self.win.lift()
         self.win.attributes("-topmost", True)
         self._apply_non_activating()
-        self.set_state("done", "✓ Pílula aqui!", auto_revert_s=1.8)
+        self.set_state("done", "✓ Pílula aqui!", auto_revert_s=1.5)
         self.on_position_changed(self.pos_x, self.pos_y)
 
     def _tick(self) -> None:
@@ -287,33 +293,46 @@ class FloatingPillOverlay:
         is_rec = self.state in ("recording_hold", "recording_locked", "recording_audio")
         is_active = self.state != "idle"
 
-        # Passo de fase ajustado para 60 FPS durante atividade
-        self._anim_phase += 0.11 if is_active else 0.08
+        self._anim_phase += 0.14 if is_active else 0.07
 
-        # Interpolação elástica de expansão da cápsula
-        target_expand = 1.0 if is_rec else (0.38 if self.state == "processing" else 0.0)
-        self._expand_prog += (target_expand - self._expand_prog) * (0.28 if is_active else 0.18)
+        target_expand = 1.0 if is_rec else (0.35 if self.state == "processing" else 0.0)
+        self._expand_prog += (target_expand - self._expand_prog) * (0.30 if is_active else 0.20)
 
-        # Física das barras de áudio em tempo real
         if is_rec:
             raw_bars = self.get_waveform_bars()
+            direct_lvl = self.get_voice_level() if self.get_voice_level else 0.0
             n_bars = len(self._smooth_bars)
-            energy_acc = 0.0
+            max_bar = max(raw_bars) if raw_bars else 0.06
+            current_e = max(direct_lvl, (sum(raw_bars) / max(1, len(raw_bars))) if raw_bars else 0.0, max_bar * 0.85)
+
+            if current_e > self._voice_energy:
+                self._voice_energy = self._voice_energy * 0.35 + current_e * 0.65
+            else:
+                self._voice_energy = self._voice_energy * 0.72 + current_e * 0.28
+
+            # Quando o usuário está falando, adiciona oscilação harmônica viva a 60 FPS em cada barra
+            # para que as barras dancem continuamente com a fala!
+            is_speaking_now = self._voice_energy > 0.10
             for i in range(n_bars):
-                rb = raw_bars[i] if i < len(raw_bars) else 0.08
-                cur = self._smooth_bars[i]
-                # Ataque veloz e decaimento sedoso
-                if rb > cur:
-                    self._smooth_bars[i] = cur + (rb - cur) * 0.68
+                rb = raw_bars[i] if i < len(raw_bars) else 0.06
+                if is_speaking_now:
+                    # Modulação harmônica dinâmica proporcional à energia da voz
+                    osc = 0.28 * self._voice_energy * math.sin(self._anim_phase * (3.2 + (i % 3) * 0.7) + i * 1.15)
+                    target_b = min(1.0, max(0.14, rb + osc))
                 else:
-                    self._smooth_bars[i] = cur + (rb - cur) * 0.24
-                energy_acc += self._smooth_bars[i]
-            avg_e = energy_acc / float(n_bars)
-            self._voice_energy = self._voice_energy * 0.62 + avg_e * 0.38
-            self._ripple_phase += 0.14 + self._voice_energy * 0.22
+                    target_b = 0.06
+
+                cur = self._smooth_bars[i]
+                if target_b > cur:
+                    self._smooth_bars[i] = cur + (target_b - cur) * 0.75
+                else:
+                    self._smooth_bars[i] = cur + (target_b - cur) * 0.35
+
+            if is_speaking_now:
+                self._ripple_phase += 0.16 + self._voice_energy * 0.24
         else:
-            self._voice_energy *= 0.82
-            self._smooth_bars = [b * 0.80 + 0.08 * 0.20 for b in self._smooth_bars]
+            self._voice_energy *= 0.75
+            self._smooth_bars = [b * 0.75 + 0.06 * 0.25 for b in self._smooth_bars]
 
         if self.visibility_mode == "always" and not self.win.winfo_viewable():
             self.win.deiconify()
@@ -331,22 +350,16 @@ class FloatingPillOverlay:
         if self.win.winfo_viewable():
             self._render_frame()
 
-        # 16ms (~60 FPS) quando gravando/processando/transicionando; 75ms em repouso econômico
         need_fast_fps = is_active or abs(self._expand_prog - target_expand) > 0.015
-        delay_ms = 16 if need_fast_fps else 75
+        delay_ms = 16 if need_fast_fps else 80
         self.root.after(delay_ms, self._tick)
 
     def _present_rgba_image(self, final_img: Image.Image) -> None:
-        """
-        Exibe a imagem RGBA usando DWM UpdateLayeredWindow (transparência alpha real de 32 bits por pixel)
-        no Windows, ou fallback limpo com alpha compositing no Canvas.
-        """
         if self._use_layered_dwm and is_windows() and self._hwnd:
             try:
                 W, H = self.width, self.height
                 arr = np.array(final_img, dtype=np.uint16)
                 alpha = arr[:, :, 3:4]
-                # Pré-multiplica RGB pelo canal Alpha para composição DWM perfeita
                 rgb_pre = (arr[:, :, 0:3] * alpha) // 255
                 bgra = np.zeros((H, W, 4), dtype=np.uint8)
                 bgra[:, :, 0] = rgb_pre[:, :, 2]
@@ -370,7 +383,7 @@ class FloatingPillOverlay:
                     pt_win = _POINT(self.pos_x, self.pos_y)
                     sz = _SIZE(W, H)
                     pt_src = _POINT(0, 0)
-                    blend = _BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_ALPHA = 1
+                    blend = _BLENDFUNCTION(0, 0, 255, 1)
                     res = user32.UpdateLayeredWindow(
                         self._hwnd,
                         hdc_screen,
@@ -380,7 +393,7 @@ class FloatingPillOverlay:
                         ctypes.byref(pt_src),
                         0,
                         ctypes.byref(blend),
-                        2,  # ULW_ALPHA = 2
+                        2,
                     )
                     gdi32.SelectObject(hdc_mem, old_bmp)
                     gdi32.DeleteObject(hbmp)
@@ -394,8 +407,7 @@ class FloatingPillOverlay:
             except Exception:
                 self._use_layered_dwm = False
 
-        # Fallback: compõe suavemente sobre fundo escuro antes de aplicar a máscara
-        dark_matte = Image.new("RGBA", (self.width, self.height), (12, 13, 20, 255))
+        dark_matte = Image.new("RGBA", (self.width, self.height), (18, 18, 17, 255))
         composited = Image.alpha_composite(dark_matte, final_img).convert("RGB")
         bg_img = Image.new("RGB", (self.width, self.height), (1, 1, 1))
         mask = final_img.split()[3].point(lambda a: 255 if a > 45 else 0)
@@ -414,10 +426,9 @@ class FloatingPillOverlay:
         img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
 
-        # Dimensões dinâmicas da cápsula com interpolação elástica (_expand_prog)
         ep = max(0.0, min(1.0, self._expand_prog))
-        pw = int((32 + ep * 10) * scale)
-        ph = int((86 + ep * 64) * scale)
+        pw = int((32 + ep * 14) * scale)
+        ph = int((84 + ep * 68) * scale)
         x0 = cx - pw // 2
         y0 = cy - ph // 2
         x1 = x0 + pw
@@ -427,184 +438,160 @@ class FloatingPillOverlay:
         is_enabled = getattr(self, "tool_enabled", True)
         is_rec = self.state in ("recording_hold", "recording_locked", "recording_audio")
         is_audio_mode = self.state == "recording_audio"
-        is_locked = self.state == "recording_locked"
 
-        # Seleção de paleta harmônica de acordo com o estado
+        # Paleta Nexbrand: Laranja Vivo + Bege Clarinho + Preto Grafite
         if is_rec:
             if is_audio_mode:
-                c_primary = (244, 63, 94)    # Rosa/Vermelho Studio Broadcast
-                c_secondary = (251, 146, 60) # Coral/Laranja quente
-            elif is_locked:
-                c_primary = (56, 189, 248)   # Ciano Elétrico (Mãos-Livres)
-                c_secondary = (168, 85, 247) # Violeta Neon
+                c_primary = (239, 68, 68)
+                c_secondary = self.CREAM_LIGHT
             else:
-                c_primary = (168, 85, 247)   # Roxo NexFlow Flagship
-                c_secondary = (56, 189, 248) # Ciano Aurora
+                c_primary = self.ORANGE_VIVID
+                c_secondary = self.CREAM_LIGHT
         elif self.state == "processing":
-            c_primary = (99, 102, 241)
-            c_secondary = (56, 189, 248)
+            c_primary = self.ORANGE_VIVID
+            c_secondary = self.CREAM_LIGHT
         elif self.state == "done":
-            c_primary = (16, 185, 129)
-            c_secondary = (52, 211, 153)
+            c_primary = self.CREAM_LIGHT
+            c_secondary = self.ORANGE_VIVID
         elif self.state == "cancelled":
-            c_primary = (244, 63, 94)
-            c_secondary = (251, 113, 133)
+            c_primary = (239, 68, 68)
+            c_secondary = self.CREAM_MUTED
         else:
-            if is_enabled:
-                c_primary = (139, 92, 246)
-                c_secondary = (99, 102, 241)
-            else:
-                c_primary = (245, 158, 11)
-                c_secondary = (217, 119, 6)
+            c_primary = self.ORANGE_VIVID if is_enabled else self.CREAM_MUTED
+            c_secondary = self.CREAM_LIGHT
 
         # -----------------------------------------------------------------
-        # 1. AURA EXTERNA REATIVA À VOZ (Ambient Glow Multicamada)
+        # 1. HALO EXTERNO REATIVO À VOZ (Laranja Vivo suave)
         # -----------------------------------------------------------------
-        voice_boost = min(1.0, max(0.0, (self._voice_energy - 0.08) * 1.45)) if is_rec else 0.0
-        breath = 0.5 + 0.5 * math.sin(self._anim_phase * (1.5 if is_rec else 0.7))
+        voice_boost = min(1.0, max(0.0, (self._voice_energy - 0.06) * 1.4)) if is_rec else 0.0
+        breath = 0.5 + 0.5 * math.sin(self._anim_phase * (1.4 if is_rec else 0.6))
 
-        max_glow_steps = 5 if is_rec else 3
-        for g_step in range(max_glow_steps, 0, -1):
-            spread = int(g_step * (2.2 + voice_boost * 2.0) * scale)
-            base_alpha = (28 + int(voice_boost * 55) + int(breath * 14)) if is_rec else int(18 + breath * 10)
-            g_alpha = max(4, int(base_alpha / (g_step * 0.85)))
-            glow_col = _lerp_color(c_primary, c_secondary, g_step / float(max_glow_steps))
-            draw.rounded_rectangle(
-                [x0 - spread, y0 - spread, x1 + spread, y1 + spread],
-                radius=radius + spread,
-                fill=(glow_col[0], glow_col[1], glow_col[2], g_alpha),
-            )
+        if is_rec or self.state == "processing":
+            for g_step in range(4, 0, -1):
+                spread = int(g_step * (1.8 + voice_boost * 2.2) * scale)
+                base_alpha = int(22 + voice_boost * 58 + breath * 10)
+                g_alpha = max(3, int(base_alpha / (g_step * 0.9)))
+                draw.rounded_rectangle(
+                    [x0 - spread, y0 - spread, x1 + spread, y1 + spread],
+                    radius=radius + spread,
+                    fill=(c_primary[0], c_primary[1], c_primary[2], g_alpha),
+                )
 
         # -----------------------------------------------------------------
-        # 2. CORPO OBSIDIAN GLASS + REFLEXO ESPECULAR
+        # 2. CÁPSULA PRETO GRAFITE + BORDA BEGE/LARANJA
         # -----------------------------------------------------------------
-        # Fundo Obsidian profundo
         draw.rounded_rectangle(
             [x0, y0, x1, y1],
             radius=radius,
-            fill=(11, 13, 22, 246),
+            fill=(18, 18, 17, 248),  # Preto Grafite #121211
         )
 
-        # Brilho interno sutil no topo da cápsula (efeito vidro curvo Apple)
-        inner_pad = int(2.2 * scale)
+        # Filete interno sutil em Bege Clarinho translúcido
+        inner_pad = int(2.0 * scale)
         draw.rounded_rectangle(
             [x0 + inner_pad, y0 + inner_pad, x1 - inner_pad, y1 - inner_pad],
             radius=max(2, radius - inner_pad),
-            outline=(255, 255, 255, 24),
+            outline=(245, 240, 230, 18),
             width=int(1.0 * scale),
         )
 
-        # Borda luminosa dinâmica (pulsa com a voz durante gravação)
-        border_col = _lerp_color(c_primary, (235, 245, 255), voice_boost * 0.45)
-        border_alpha = 235 if is_rec else 205
+        if is_rec:
+            border_col = _lerp_color(self.ORANGE_VIVID, self.CREAM_LIGHT, voice_boost * 0.45)
+            border_alpha = 245
+        elif self.state in ("processing", "done"):
+            border_col = c_primary
+            border_alpha = 230
+        else:
+            border_col = (72, 68, 62) if is_enabled else (90, 75, 50)
+            border_alpha = 220
+
         draw.rounded_rectangle(
             [x0, y0, x1, y1],
             radius=radius,
             outline=(border_col[0], border_col[1], border_col[2], border_alpha),
-            width=int(1.8 * scale),
+            width=int(1.7 * scale),
         )
 
         # -----------------------------------------------------------------
         # 3. CONTEÚDO INTERNO POR ESTADO
         # -----------------------------------------------------------------
         if self.state == "idle":
-            # Joia superior respirante
+            # Ponto superior Laranja Vivo
             dot_y = y0 + int(15 * scale)
-            dot_r = int(3.8 * scale)
+            dot_r = int(3.6 * scale)
             if is_enabled:
-                p_alpha = int(75 + 65 * breath)
+                p_alpha = int(50 + 55 * breath)
                 draw.ellipse(
                     [cx - dot_r * 2, dot_y - dot_r * 2, cx + dot_r * 2, dot_y + dot_r * 2],
-                    fill=(c_primary[0], c_primary[1], c_primary[2], p_alpha),
+                    fill=(255, 90, 31, p_alpha),
                 )
                 draw.ellipse(
                     [cx - dot_r, dot_y - dot_r, cx + dot_r, dot_y + dot_r],
-                    fill=(196, 181, 253, 255),
-                )
-                # Brilho especular na joia
-                hl_r = max(1, dot_r // 3)
-                draw.ellipse(
-                    [cx - dot_r // 2, dot_y - dot_r // 2, cx - dot_r // 2 + hl_r * 2, dot_y - dot_r // 2 + hl_r * 2],
-                    fill=(255, 255, 255, 220),
+                    fill=(255, 90, 31, 255),
                 )
             else:
                 draw.ellipse(
                     [cx - dot_r, dot_y - dot_r, cx + dot_r, dot_y + dot_r],
-                    fill=(245, 158, 11, 255),
+                    fill=(168, 162, 150, 200),
                 )
 
-            # Logotipo central ou ícone minimalista de ondas
-            if self.logo_img:
-                logo_sz = int(19 * scale)
-                logo_resized = self.logo_img.resize((logo_sz, logo_sz), Image.Resampling.LANCZOS)
+            # Centro: 3 barras verticais minimalistas em Bege Clarinho
+            bar_w = int(2.4 * scale)
+            bar_gap = int(3.6 * scale)
+            heights = [7 * scale, 14 * scale, 7 * scale]
+            xs = [cx - bar_w - bar_gap, cx, cx + bar_w + bar_gap]
+            for idx_b, (bx, bh) in enumerate(zip(xs, heights)):
+                col = (245, 240, 230, 240) if idx_b == 1 else (168, 162, 150, 200)
                 if not is_enabled:
-                    r, g, b, a = logo_resized.split()
-                    a = a.point(lambda p: int(p * 0.45))
-                    logo_resized = Image.merge("RGBA", (r, g, b, a))
-                img.paste(logo_resized, (int(cx - logo_sz / 2), int(cy - logo_sz / 2)), logo_resized)
-            else:
-                bar_w = int(2.2 * scale)
-                bar_gap = int(3.2 * scale)
-                heights = [7 * scale, 13 * scale, 7 * scale]
-                xs = [cx - bar_w - bar_gap, cx, cx + bar_w + bar_gap]
-                col = (196, 181, 253, 225) if is_enabled else (245, 158, 11, 180)
-                for bx, bh in zip(xs, heights):
-                    draw.rounded_rectangle(
-                        [bx - bar_w // 2, cy - bh // 2, bx + bar_w // 2, cy + bh // 2],
-                        radius=bar_w // 2,
-                        fill=col,
-                    )
-
-            # Indicador inferior
-            bot_y = y1 - int(14 * scale)
-            if is_enabled:
-                pill_w = int(8 * scale)
-                pill_h = int(2.4 * scale)
+                    col = (110, 106, 97, 150)
                 draw.rounded_rectangle(
-                    [cx - pill_w // 2, bot_y - pill_h // 2, cx + pill_w // 2, bot_y + pill_h // 2],
-                    radius=pill_h // 2,
-                    fill=(148, 163, 184, 170),
+                    [bx - bar_w // 2, cy - bh // 2, bx + bar_w // 2, cy + bh // 2],
+                    radius=bar_w // 2,
+                    fill=col,
                 )
-            else:
-                pw_p = int(1.6 * scale)
-                ph_p = int(6 * scale)
-                draw.rectangle([cx - 3 * scale, bot_y - ph_p // 2, cx - 3 * scale + pw_p, bot_y + ph_p // 2], fill=(245, 158, 11, 210))
-                draw.rectangle([cx + 1.5 * scale, bot_y - ph_p // 2, cx + 1.5 * scale + pw_p, bot_y + ph_p // 2], fill=(245, 158, 11, 210))
+
+            # Base: Traço discreto Bege
+            bot_y = y1 - int(14 * scale)
+            pill_w = int(8 * scale)
+            pill_h = int(2.2 * scale)
+            draw.rounded_rectangle(
+                [cx - pill_w // 2, bot_y - pill_h // 2, cx + pill_w // 2, bot_y + pill_h // 2],
+                radius=pill_h // 2,
+                fill=(168, 162, 150, 150),
+            )
 
         elif is_rec:
-            # --- TOPO: ORBE ACÚSTICO COM ONDAS DE CHOQUE REATIVAS À VOZ ---
-            orb_y = y0 + int(18 * scale)
-            base_orb_r = int((4.2 + voice_boost * 1.6) * scale)
+            # --- TOPO: INDICADOR LARANJA VIVO + ONDA ACÚSTICA ---
+            orb_y = y0 + int(17 * scale)
+            base_orb_r = int((4.0 + voice_boost * 1.8) * scale)
 
-            # Anel de onda expansiva (ripple) quando o usuário fala
-            ripple_prog = (self._ripple_phase % 1.0)
-            ripple_r = int(base_orb_r + ripple_prog * (7.5 + voice_boost * 4.5) * scale)
-            ripple_alpha = int((1.0 - ripple_prog) * (95 + voice_boost * 115))
-            if ripple_alpha > 8:
-                draw.ellipse(
-                    [cx - ripple_r, orb_y - ripple_r, cx + ripple_r, orb_y + ripple_r],
-                    outline=(c_secondary[0], c_secondary[1], c_secondary[2], ripple_alpha),
-                    width=max(1, int(1.4 * scale)),
-                )
+            if voice_boost > 0.05:
+                ripple_prog = self._ripple_phase % 1.0
+                ripple_r = int(base_orb_r + ripple_prog * (7.0 + voice_boost * 5.0) * scale)
+                ripple_alpha = int((1.0 - ripple_prog) * (90 + voice_boost * 120))
+                if ripple_alpha > 8:
+                    draw.ellipse(
+                        [cx - ripple_r, orb_y - ripple_r, cx + ripple_r, orb_y + ripple_r],
+                        outline=(255, 90, 31, ripple_alpha),
+                        width=max(1, int(1.4 * scale)),
+                    )
 
-            # Halo interno do orbe
-            halo_r = int(base_orb_r * 1.75)
+            halo_r = int(base_orb_r * 1.7)
             draw.ellipse(
                 [cx - halo_r, orb_y - halo_r, cx + halo_r, orb_y + halo_r],
-                fill=(c_primary[0], c_primary[1], c_primary[2], int(105 + voice_boost * 110)),
+                fill=(255, 90, 31, int(95 + voice_boost * 120)),
             )
-            # Núcleo do orbe
-            orb_core_col = _lerp_color(c_primary, (255, 255, 255), 0.35 + voice_boost * 0.45)
+            orb_col = _lerp_color(self.ORANGE_VIVID, self.CREAM_LIGHT, voice_boost * 0.55)
             draw.ellipse(
                 [cx - base_orb_r, orb_y - base_orb_r, cx + base_orb_r, orb_y + base_orb_r],
-                fill=(orb_core_col[0], orb_core_col[1], orb_core_col[2], 255),
+                fill=(orb_col[0], orb_col[1], orb_col[2], 255),
             )
 
-            # Cronômetro digital minimalista renderizado com anti-aliasing perfeito
+            # Cronômetro em Bege Clarinho
             dur = int(self.get_recording_duration())
             mins, secs = divmod(dur, 60)
             time_str = f"{secs}s" if mins == 0 else f"{mins}:{secs:02d}"
-            timer_y = y0 + int(34 * scale)
+            timer_y = y0 + int(33 * scale)
             try:
                 bbox = draw.textbbox((0, 0), time_str, font=self._timer_font)
                 tw = bbox[2] - bbox[0]
@@ -613,97 +600,86 @@ class FloatingPillOverlay:
                     (cx - tw // 2, timer_y - th // 2),
                     time_str,
                     font=self._timer_font,
-                    fill=(203, 213, 225, 230),
+                    fill=(245, 240, 230, 225),
                 )
             except Exception:
                 pass
 
-            # --- CENTRO: ESPECTRO FLUIDO DE 9 BANDAS HARMÔNICAS ---
+            # --- CENTRO: 9 BARRAS DE VOZ ULTRA-REATIVAS (Laranja Vivo -> Bege Clarinho) ---
             num_bars = 9
-            bar_h = int(3.2 * scale)
-            bar_gap = int(3.7 * scale)
+            bar_h = int(3.4 * scale)
+            bar_gap = int(3.8 * scale)
             total_wave_h = num_bars * bar_h + (num_bars - 1) * bar_gap
             wave_top_y = cy - total_wave_h // 2 + int(5 * scale)
 
-            center_idx = (num_bars - 1) / 2.0
+            max_half_w = (pw // 2) - int(4.5 * scale)
+            min_half_w = int(2.6 * scale)  # Bem curtinha no silêncio para contraste máximo ao falar!
+
             for i in range(num_bars):
-                b_val = self._smooth_bars[i] if i < len(self._smooth_bars) else 0.10
-                dist_from_center = abs(i - center_idx) / center_idx  # 0.0 no centro -> 1.0 nas pontas
-                envelope = 1.0 - 0.28 * (dist_from_center ** 1.5)
+                lvl = self._smooth_bars[i] if i < len(self._smooth_bars) else 0.06
+                lvl = min(1.0, max(0.06, lvl))
 
-                # Movimento orgânico de onda viajante + energia real da frequência da voz
-                travel_wave = 0.07 * math.sin(self._anim_phase * 2.4 - i * 0.65)
-                idle_breathe = 0.04 * math.cos(self._anim_phase * 1.3 + i * 0.8)
-                lvl = min(1.0, max(0.11, (b_val * envelope) + travel_wave + idle_breathe))
-
-                max_half_w = (pw // 2) - int(5.0 * scale)
-                min_half_w = int(3.2 * scale)
-                bar_w_half = int(min_half_w + lvl * (max_half_w - min_half_w))
-
+                bar_w_half = int(min_half_w + ((lvl - 0.06) / 0.94) * (max_half_w - min_half_w))
                 by0 = wave_top_y + i * (bar_h + bar_gap)
                 by1 = by0 + bar_h
 
-                # Cor gradiente da barra (interpola entre primária, secundária e núcleo branco quente nos picos)
-                color_t = min(1.0, max(0.0, (lvl - 0.12) / 0.78))
-                bar_rgb = _lerp_color(c_primary, c_secondary, (i / float(num_bars - 1)) * 0.65 + color_t * 0.35)
-                if lvl > 0.58:
-                    hot_t = min(1.0, (lvl - 0.58) / 0.42)
-                    bar_rgb = _lerp_color(bar_rgb, (248, 250, 252), hot_t * 0.65)
+                # Em silêncio: Bege escuro discreto; Falando: Laranja Vivo -> Bege Clarinho nos picos!
+                if lvl < 0.14:
+                    bar_rgb = (95, 90, 82)
+                else:
+                    t_col = min(1.0, (lvl - 0.14) / 0.72)
+                    bar_rgb = _lerp_color(self.ORANGE_VIVID, self.CREAM_LIGHT, t_col * 0.85)
 
-                # Halo luminoso ao redor de cada barra ativa
-                if lvl > 0.22:
+                # Brilho laranja suave atrás das barras ativas
+                if lvl > 0.20:
                     glow_pad = int(1.6 * scale)
                     draw.rounded_rectangle(
                         [cx - bar_w_half - glow_pad, by0 - glow_pad // 2, cx + bar_w_half + glow_pad, by1 + glow_pad // 2],
                         radius=(bar_h + glow_pad) // 2,
-                        fill=(bar_rgb[0], bar_rgb[1], bar_rgb[2], int(55 + lvl * 75)),
+                        fill=(255, 90, 31, int(50 + lvl * 80)),
                     )
 
-                # Cápsula principal da barra de onda
                 draw.rounded_rectangle(
                     [cx - bar_w_half, by0, cx + bar_w_half, by1],
                     radius=bar_h // 2,
                     fill=(bar_rgb[0], bar_rgb[1], bar_rgb[2], 255),
                 )
 
-                # Núcleo especular brilhante no centro da barra quando a voz está forte
-                if lvl > 0.38:
-                    core_w_half = max(int(1.8 * scale), int(bar_w_half * 0.52))
+                # Núcleo central em Bege Clarinho puro quando a barra expande
+                if lvl > 0.35:
+                    core_w_half = max(int(1.8 * scale), int(bar_w_half * 0.55))
                     core_pad_y = max(1, int(0.7 * scale))
                     draw.rounded_rectangle(
                         [cx - core_w_half, by0 + core_pad_y, cx + core_w_half, by1 - core_pad_y],
                         radius=max(1, (bar_h - 2 * core_pad_y) // 2),
-                        fill=(255, 255, 255, int(110 + lvl * 120)),
+                        fill=(245, 240, 230, int(130 + lvl * 120)),
                     )
 
-            # --- BASE: BOTÃO GLASS DE CANCELAR (×) ---
+            # --- BASE: BOTÃO CANCELAR (×) ---
             btn_y = y1 - int(17 * scale)
-            btn_r = int(7.8 * scale)
+            btn_r = int(7.6 * scale)
             draw.ellipse(
                 [cx - btn_r, btn_y - btn_r, cx + btn_r, btn_y + btn_r],
-                fill=(28, 32, 48, 240),
-                outline=(255, 255, 255, 38),
+                fill=(32, 31, 29, 245),
+                outline=(245, 240, 230, 35),
                 width=max(1, int(1.0 * scale)),
             )
-            off = int(2.7 * scale)
-            x_col = (186, 196, 218, 240)
+            off = int(2.6 * scale)
+            x_col = (245, 240, 230, 220)
             draw.line([cx - off, btn_y - off, cx + off, btn_y + off], fill=x_col, width=int(1.7 * scale))
             draw.line([cx - off, btn_y + off, cx + off, btn_y - off], fill=x_col, width=int(1.7 * scale))
 
         elif self.state == "processing":
-            # --- ORBITAL DUPLO DE IA ---
-            spin_r = int(10.0 * scale)
-            # Núcleo central pulsante
-            core_r = int((3.2 + 0.8 * breath) * scale)
+            spin_r = int(9.5 * scale)
+            core_r = int((3.0 + 0.7 * breath) * scale)
             draw.ellipse(
                 [cx - core_r * 2, cy - core_r * 2, cx + core_r * 2, cy + core_r * 2],
-                fill=(99, 102, 241, 80),
+                fill=(255, 90, 31, 80),
             )
             draw.ellipse(
                 [cx - core_r, cy - core_r, cx + core_r, cy + core_r],
-                fill=(224, 231, 255, 255),
+                fill=(245, 240, 230, 255),
             )
-            # Partículas orbitais com cauda de cometa
             num_dots = 10
             for i in range(num_dots):
                 ang = self._anim_phase * 2.2 + i * (2 * math.pi / num_dots)
@@ -712,7 +688,7 @@ class FloatingPillOverlay:
                 prog = (i + 1) / float(num_dots)
                 alpha = int(45 + 210 * (prog ** 1.4))
                 pr = int((1.4 + 1.5 * prog) * scale)
-                dot_col = _lerp_color(c_primary, c_secondary, prog)
+                dot_col = _lerp_color(self.ORANGE_VIVID, self.CREAM_LIGHT, prog)
                 draw.ellipse(
                     [px - pr, py - pr, px + pr, py + pr],
                     fill=(dot_col[0], dot_col[1], dot_col[2], alpha),
@@ -723,19 +699,18 @@ class FloatingPillOverlay:
             badge_r = int(11.0 * scale)
             draw.ellipse(
                 [cx - badge_r, cy - badge_r, cx + badge_r, cy + badge_r],
-                fill=(c_primary[0], c_primary[1], c_primary[2], 45),
+                fill=(255, 90, 31, 45) if is_ok else (239, 68, 68, 45),
             )
             if is_ok:
                 p1 = (cx - int(5.5 * scale), cy + int(0.5 * scale))
                 p2 = (cx - int(1.5 * scale), cy + int(4.8 * scale))
                 p3 = (cx + int(6.2 * scale), cy - int(3.8 * scale))
-                draw.line([p1, p2], fill=(52, 211, 153, 255), width=int(2.4 * scale))
-                draw.line([p2, p3], fill=(52, 211, 153, 255), width=int(2.4 * scale))
+                draw.line([p1, p2], fill=(245, 240, 230, 255), width=int(2.4 * scale))
+                draw.line([p2, p3], fill=(255, 90, 31, 255), width=int(2.4 * scale))
             else:
                 off = int(4.2 * scale)
-                draw.line([cx - off, cy - off, cx + off, cy + off], fill=(251, 113, 133, 255), width=int(2.2 * scale))
-                draw.line([cx - off, cy + off, cx + off, cy - off], fill=(251, 113, 133, 255), width=int(2.2 * scale))
+                draw.line([cx - off, cy - off, cx + off, cy + off], fill=(239, 68, 68, 255), width=int(2.2 * scale))
+                draw.line([cx - off, cy + off, cx + off, cy - off], fill=(239, 68, 68, 255), width=int(2.2 * scale))
 
-        # Supersampling 3x -> 1x com filtro LANCZOS
         final_img = img.resize((self.width, self.height), Image.Resampling.LANCZOS)
         self._present_rgba_image(final_img)
