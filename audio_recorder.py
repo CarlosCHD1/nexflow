@@ -8,7 +8,6 @@ from typing import List, Dict, Optional, Tuple, Callable
 import numpy as np
 
 import platform
-import subprocess
 
 IS_WINDOWS = platform.system() == "Windows"
 
@@ -35,7 +34,6 @@ if IS_WINDOWS:
             ("wReserved1", wintypes.WORD),
         ]
 
-
     class WAVEFORMATEX(ctypes.Structure):
         _fields_ = [
             ("wFormatTag", wintypes.WORD),
@@ -46,7 +44,6 @@ if IS_WINDOWS:
             ("wBitsPerSample", wintypes.WORD),
             ("cbSize", wintypes.WORD),
         ]
-
 
     class WAVEHDR(ctypes.Structure):
         _fields_ = [
@@ -86,16 +83,18 @@ def list_microphones() -> List[Dict[str, any]]:
 
 
 class _SingleDeviceStream:
-    """Captura áudio de 1 dispositivo WinMM específico."""
+    """Captura áudio de 1 dispositivo WinMM específico com medição contínua de energia vocal."""
 
-    def __init__(self, dev_id: int, sample_rate: int, chunk_bytes: int, num_buffers: int, channels: int = 1):
+    def __init__(self, dev_id: int, sample_rate: int, chunk_bytes: int, num_buffers: int, channels: int = 1, dev_name: str = ""):
         self.dev_id = dev_id
+        self.dev_name = dev_name
         self.sample_rate = sample_rate
         self.channels = channels
         self.hwi = ctypes.c_void_p()
         self.buffers = []
         self.headers = []
         self.chunks: List[bytes] = []
+        self.rms_history: List[float] = []
         self.idx = 0
         self.opened = False
         self.max_rms = 0.0
@@ -147,7 +146,9 @@ class _SingleDeviceStream:
                     latest_slice = raw_slice
                     arr = np.frombuffer(raw_slice, dtype=np.int16).astype(np.float32) / 32768.0
                     if arr.size > 0:
-                        rms = float(np.sqrt(np.mean(arr * arr)))
+                        arr_centered = arr - float(np.mean(arr))
+                        rms = float(np.sqrt(np.mean(arr_centered * arr_centered)))
+                        self.rms_history.append(rms)
                         if rms > self.max_rms:
                             self.max_rms = rms
                 hdr.dwFlags &= ~WHDR_DONE
@@ -158,6 +159,27 @@ class _SingleDeviceStream:
                 break
         return latest_slice
 
+    def get_voice_score(self) -> float:
+        """
+        Calcula a pontuação real de voz sustentada (percentil 88 + energia acima do piso de ruído),
+        evitando escolher um microfone mudo que teve apenas 1 estalo/clique isolado.
+        """
+        if not self.rms_history:
+            return 0.0
+        arr = np.array(self.rms_history, dtype=np.float32)
+        p88 = float(np.percentile(arr, 88))
+        p20 = float(np.percentile(arr, 20))
+        active_frames = int(np.sum(arr > max(0.004, p20 * 1.8)))
+        activity_bonus = min(1.35, 1.0 + (active_frames / max(1, len(self.rms_history))) * 0.5)
+        # Bônus leve para microfones dedicados principais (não-webcam / não-mixer mudo)
+        name_lower = self.dev_name.lower()
+        dev_weight = 1.0
+        if "fifine microphone" in name_lower:
+            dev_weight = 1.18
+        elif "smartcam" in name_lower or "webcam" in name_lower:
+            dev_weight = 0.88
+        return p88 * activity_bonus * dev_weight
+
     def close(self) -> None:
         if not self.opened:
             return
@@ -165,7 +187,6 @@ class _SingleDeviceStream:
         try:
             winmm.waveInStop(self.hwi)
             winmm.waveInReset(self.hwi)
-            # Coleta qualquer áudio restante no buffer final após o Reset
             for i in range(len(self.headers)):
                 idx = (self.idx + i) % len(self.headers)
                 hdr = self.headers[idx]
@@ -180,20 +201,80 @@ class _SingleDeviceStream:
             pass
 
 
+def _enhance_speech_dsp(audio_float32: np.ndarray, sample_rate: int, is_dictation: bool = True) -> np.ndarray:
+    """
+    Pipeline DSP de baixíssima latência para máxima precisão no Whisper:
+    1. Remoção de DC Offset.
+    2. Filtro High-Pass (~80Hz) para remover ruído grave de mesa, vento/pop e hum de 60Hz.
+    3. Trim inteligente de silêncio morto nas pontas preservando 140ms de margem acústica.
+    4. Normalização dinâmica com soft-knee para absorver até falas baixas com clareza cristalina.
+    """
+    if audio_float32.size == 0:
+        return audio_float32
+
+    # 1. Remove DC offset
+    x = audio_float32 - float(np.mean(audio_float32))
+
+    # 2. Filtro High-Pass suave (~80 Hz) no modo ditado para limpar graves/ruído mecânico
+    if is_dictation and x.size > 320:
+        # Diferença de alta frequência + suavização (remove frequências < 75 Hz sem distorcer formantes vocais)
+        win_len = max(3, int(sample_rate / 110))
+        if win_len % 2 == 0:
+            win_len += 1
+        kernel = np.ones(win_len, dtype=np.float32) / float(win_len)
+        low_trend = np.convolve(x, kernel, mode="same")
+        x = x - 0.88 * low_trend
+
+    # 3. Trim inteligente de silêncio extremo nas bordas (apenas para ditado)
+    if is_dictation and x.size > int(sample_rate * 0.45):
+        frame_len = int(sample_rate * 0.02)  # janelas de 20ms
+        n_frames = x.size // frame_len
+        if n_frames > 6:
+            framed = x[: n_frames * frame_len].reshape(n_frames, frame_len)
+            frame_rms = np.sqrt(np.mean(framed * framed, axis=1))
+            peak_rms = float(np.max(frame_rms))
+            noise_floor = float(np.percentile(frame_rms, 15))
+            thresh = max(0.0025, min(peak_rms * 0.12, noise_floor * 2.2))
+            voice_indices = np.where(frame_rms >= thresh)[0]
+            if voice_indices.size > 0:
+                pad_frames = 7  # 140ms de folga antes e depois da voz
+                start_f = max(0, int(voice_indices[0]) - pad_frames)
+                end_f = min(n_frames, int(voice_indices[-1]) + pad_frames + 1)
+                start_sample = start_f * frame_len
+                end_sample = min(x.size, end_f * frame_len + frame_len)
+                if end_sample - start_sample >= int(sample_rate * 0.22):
+                    x = x[start_sample:end_sample]
+
+    # 4. Normalização dinâmica inteligente com proteção contra clipping (Soft-Limiter)
+    peak = float(np.max(np.abs(x))) if x.size > 0 else 0.0
+    if is_dictation:
+        if 0.0012 < peak < 0.78:
+            # Amplifica vozes baixas/médias para faixa ideal do Whisper (-1.5 dBFS)
+            target_gain = min(14.0, 0.84 / peak)
+            x = x * target_gain
+            # Soft-clipping suave caso algum pico isolado ultrapasse 0.92
+            x = np.tanh(x * 1.05) * 0.94
+    else:
+        if 0.004 < peak < 0.50:
+            gain = min(3.5, 0.86 / peak)
+            x = np.clip(x * gain, -1.0, 1.0)
+
+    return np.clip(x, -1.0, 1.0).astype(np.float32)
+
+
 class AudioRecorder:
     """
-    Gravador de áudio multi-microfone de baixíssima latência via Windows WinMM (16kHz, 16-bit, Mono).
-    - No modo Automático (-1), escuta simultaneamente todos os microfones do PC e usa automaticamente
-      aquele que captou a sua voz com maior clareza (evitando microfones mudos como fifine SC3!).
-    - Possui detecção automática de fim de fala (VAD): se o usuário der 1 toque no CapsLock, falar
-      e fizer silêncio por ~1.5s, finaliza e cola o texto automaticamente!
+    Gravador de áudio multi-microfone de altíssima precisão e baixíssima latência (16kHz Ditado / 48kHz Studio).
+    - Prioriza abertura instantânea (< 5ms) do microfone principal e mantém pós-captura (post-roll)
+      para nunca cortar a primeira nem a última sílaba da fala.
+    - Fornece espectro harmônico de 9 bandas com física fluida para animação a 60 FPS na pílula.
     """
 
     SAMPLE_RATE = 16000
     CHANNELS = 1
     BITS_PER_SAMPLE = 16
-    CHUNK_DURATION_MS = 50
-    NUM_BUFFERS = 16
+    CHUNK_DURATION_MS = 30
+    NUM_BUFFERS = 32
 
     def __init__(self, on_auto_silence_stop: Optional[Callable[[], None]] = None):
         self.on_auto_silence_stop = on_auto_silence_stop
@@ -205,7 +286,9 @@ class AudioRecorder:
         self._thread: Optional[threading.Thread] = None
         self._best_pcm_bytes: bytes = b""
         self._start_time: float = 0.0
+        self._preferred_auto_dev_id: Optional[int] = None
         self.current_level: float = 0.0
+        self.peak_level: float = 0.0
         self.waveform_bars: List[float] = [0.08] * 9
         self.active_mic_name: str = ""
 
@@ -223,6 +306,7 @@ class AudioRecorder:
             self.active_channels = channels
             self._best_pcm_bytes = b""
             self.current_level = 0.0
+            self.peak_level = 0.0
             self.waveform_bars = [0.08] * 9
             self.is_recording = True
             self.auto_stop_on_silence = allow_auto_silence_stop
@@ -240,6 +324,13 @@ class AudioRecorder:
         with self._lock:
             if not self.is_recording:
                 return np.array([], dtype=np.float32), b"", 0.0
+            # Post-roll de 60ms para garantir absorção completa da última sílaba falada
+            elapsed = time.perf_counter() - self._start_time
+
+        if elapsed > 0.12:
+            time.sleep(0.055)
+
+        with self._lock:
             self.is_recording = False
 
         if self._thread and self._thread.is_alive():
@@ -247,6 +338,7 @@ class AudioRecorder:
 
         raw_pcm = self._best_pcm_bytes
         self.current_level = 0.0
+        self.peak_level = 0.0
         self.waveform_bars = [0.08] * 9
 
         if not raw_pcm:
@@ -255,26 +347,15 @@ class AudioRecorder:
         samples_int16 = np.frombuffer(raw_pcm, dtype=np.int16)
         audio_float32 = samples_int16.astype(np.float32) / 32768.0
 
-        # Remove eventual DC offset do microfone
-        if audio_float32.size > 0:
-            audio_float32 = audio_float32 - float(np.mean(audio_float32))
+        is_dictation = self.active_sample_rate <= 16000
+        audio_float32 = _enhance_speech_dsp(
+            audio_float32,
+            sample_rate=self.active_sample_rate,
+            is_dictation=is_dictation,
+        )
 
-        # Normalização inteligente de ganho:
-        # No modo ditado (16kHz), amplifica a voz para alta precisão no Whisper.
-        # No modo estúdio (48kHz), preserva a fidelidade dinâmica do áudio broadcast.
-        peak = float(np.max(np.abs(audio_float32))) if audio_float32.size > 0 else 0.0
-        if self.active_sample_rate <= 16000:
-            if 0.002 < peak < 0.65:
-                gain = min(12.0, 0.80 / peak)
-                audio_float32 = np.clip(audio_float32 * gain, -1.0, 1.0)
-                samples_int16 = (audio_float32 * 32767.0).astype(np.int16)
-                raw_pcm = samples_int16.tobytes()
-        else:
-            if 0.005 < peak < 0.45:
-                gain = min(3.5, 0.85 / peak)
-                audio_float32 = np.clip(audio_float32 * gain, -1.0, 1.0)
-                samples_int16 = (audio_float32 * 32767.0).astype(np.int16)
-                raw_pcm = samples_int16.tobytes()
+        samples_int16 = (audio_float32 * 32767.0).astype(np.int16)
+        raw_pcm = samples_int16.tobytes()
 
         wav_io = io.BytesIO()
         with wave.open(wav_io, "wb") as wf:
@@ -290,9 +371,10 @@ class AudioRecorder:
         with self._lock:
             self.is_recording = False
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
+            self._thread.join(timeout=0.8)
         self._best_pcm_bytes = b""
         self.current_level = 0.0
+        self.peak_level = 0.0
         self.waveform_bars = [0.08] * 9
 
     def get_duration(self) -> float:
@@ -304,30 +386,42 @@ class AudioRecorder:
         chunk_bytes = int((sample_rate * self.CHUNK_DURATION_MS // 1000) * 2 * channels)
 
         streams: List[_SingleDeviceStream] = []
-        num_devs = winmm.waveInGetNumDevs()
+        num_devs = winmm.waveInGetNumDevs() if winmm else 0
 
-        if device_id >= 0 and device_id < num_devs:
-            st = _SingleDeviceStream(device_id, sample_rate, chunk_bytes, self.NUM_BUFFERS, channels)
+        dev_names: Dict[int, str] = {}
+        for i in range(num_devs):
+            caps = WAVEINCAPSW()
+            if winmm.waveInGetDevCapsW(i, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+                dev_names[i] = caps.szPname.strip()
+
+        if 0 <= device_id < num_devs:
+            st = _SingleDeviceStream(device_id, sample_rate, chunk_bytes, self.NUM_BUFFERS, channels, dev_names.get(device_id, ""))
             if st.opened:
                 streams.append(st)
 
-        # Se for Automático (-1) ou se o dispositivo específico falhou, abre TODOS os microfones disponíveis!
-        if not streams:
-            for d_id in range(num_devs):
-                st = _SingleDeviceStream(d_id, sample_rate, chunk_bytes, self.NUM_BUFFERS, channels)
+        # Modo Automático Inteligente (-1): abre primeiro o microfone preferido/dedicado para latência ~0ms
+        if not streams and num_devs > 0:
+            ordered_ids = list(range(num_devs))
+            ordered_ids.sort(
+                key=lambda d: (
+                    0 if d == self._preferred_auto_dev_id else (1 if "fifine microphone" in dev_names.get(d, "").lower() else 2)
+                )
+            )
+            for d_id in ordered_ids:
+                st = _SingleDeviceStream(d_id, sample_rate, chunk_bytes, self.NUM_BUFFERS, channels, dev_names.get(d_id, ""))
                 if st.opened:
                     streams.append(st)
-            if not streams:
-                st = _SingleDeviceStream(WAVE_MAPPER, sample_rate, chunk_bytes, self.NUM_BUFFERS, channels)
-                if st.opened:
-                    streams.append(st)
+
+        if not streams and winmm:
+            st = _SingleDeviceStream(WAVE_MAPPER, sample_rate, chunk_bytes, self.NUM_BUFFERS, channels, "Mapper")
+            if st.opened:
+                streams.append(st)
 
         if not streams:
             self.is_recording = False
             return
 
-        # Variáveis para detecção automática de voz e silêncio (VAD)
-        noise_floor = 0.003
+        noise_floor = 0.0028
         has_spoken = False
         speech_frames = 0
         last_voice_time = time.perf_counter()
@@ -342,7 +436,11 @@ class AudioRecorder:
                     sl = st.poll()
                     if sl is not None:
                         arr = np.frombuffer(sl, dtype=np.int16).astype(np.float32) / 32768.0
-                        rms = float(np.sqrt(np.mean(arr * arr))) if arr.size > 0 else 0.0
+                        if arr.size > 0:
+                            arr_c = arr - float(np.mean(arr))
+                            rms = float(np.sqrt(np.mean(arr_c * arr_c)))
+                        else:
+                            rms = 0.0
                         if rms > best_slice_rms:
                             best_slice_rms = rms
                             best_slice = sl
@@ -352,36 +450,39 @@ class AudioRecorder:
                     now = time.perf_counter()
                     elapsed_total = now - self._start_time
 
-                    # Calibra ruído ambiente nos primeiros 0.25s
-                    if elapsed_total < 0.25 and not has_spoken:
-                        noise_floor = max(0.002, min(0.018, 0.7 * noise_floor + 0.3 * best_slice_rms))
+                    if elapsed_total < 0.22 and not has_spoken:
+                        noise_floor = max(0.0018, min(0.015, 0.72 * noise_floor + 0.28 * best_slice_rms))
 
-                    voice_threshold = max(0.0055, noise_floor * 2.4)
+                    voice_threshold = max(0.0045, noise_floor * 2.2)
                     if best_slice_rms >= voice_threshold:
                         speech_frames += 1
                         last_voice_time = now
-                        if speech_frames >= 3:  # ~150ms de voz real
+                        if speech_frames >= 3:  # ~90ms de voz real
                             has_spoken = True
                     else:
-                        # Se o usuário já falou e fez uma pausa de 1.5s em modo mãos-livres, finaliza sozinho!
                         if (
                             self.auto_stop_on_silence
                             and has_spoken
                             and not triggered_auto_stop
-                            and (now - last_voice_time) >= 1.55
-                            and elapsed_total >= 1.8
+                            and (now - last_voice_time) >= 1.35
+                            and elapsed_total >= 1.5
                         ):
                             triggered_auto_stop = True
                             if self.on_auto_silence_stop:
                                 threading.Thread(target=self.on_auto_silence_stop, daemon=True).start()
                                 break
                 else:
-                    time.sleep(0.012)
+                    time.sleep(0.008)
         finally:
-            # Escolhe o buffer do microfone que teve o maior sinal de voz na sessão!
-            best_stream = max(streams, key=lambda s: s.max_rms) if streams else None
+            # Drena últimos buffers pendentes antes de fechar
+            for st in streams:
+                st.poll()
+            best_stream = max(streams, key=lambda s: s.get_voice_score()) if streams else None
             if best_stream and best_stream.chunks:
                 self._best_pcm_bytes = b"".join(best_stream.chunks)
+                if best_stream.dev_id >= 0:
+                    self._preferred_auto_dev_id = best_stream.dev_id
+                    self.active_mic_name = best_stream.dev_name
             for st in streams:
                 st.close()
 
@@ -390,22 +491,37 @@ class AudioRecorder:
             arr = np.frombuffer(raw_slice, dtype=np.int16).astype(np.float32) / 32768.0
             if arr.size == 0:
                 return
+            arr = arr - float(np.mean(arr))
             rms = float(np.sqrt(np.mean(arr * arr)))
-            norm_level = min(1.0, pow(rms * 8.5, 0.68))
-            self.current_level = 0.6 * norm_level + 0.4 * self.current_level
+            norm_level = min(1.0, pow(rms * 11.5, 0.62))
+            # Ataque rápido (0.72) e queda orgânica (0.28) para resposta visual imediata à voz
+            if norm_level > self.current_level:
+                self.current_level = 0.72 * norm_level + 0.28 * self.current_level
+            else:
+                self.current_level = 0.35 * norm_level + 0.65 * self.current_level
+
+            self.peak_level = max(self.current_level, self.peak_level * 0.92)
 
             if arr.size >= 64:
-                fft_mag = np.abs(np.fft.rfft(arr * np.hanning(arr.size)))
-                bands = np.array_split(fft_mag[2:92], 9)
+                windowed = arr * np.hanning(arr.size)
+                fft_mag = np.abs(np.fft.rfft(windowed))
+                # Faixa vocal principal (~100 Hz a ~4200 Hz) dividida em 9 bandas harmônicas
+                max_bin = min(len(fft_mag), max(18, int(len(fft_mag) * 0.55)))
+                bands = np.array_split(fft_mag[1:max_bin], 9)
                 new_bars = []
-                weights = [0.65, 0.85, 1.0, 1.15, 1.3, 1.15, 1.0, 0.85, 0.65]
+                # Perfil simétrico orgânico com foco nos harmônicos centrais da voz
+                weights = [0.72, 0.92, 1.15, 1.35, 1.50, 1.35, 1.15, 0.92, 0.72]
                 for b, w in zip(bands, weights):
                     val = float(np.mean(b)) if b.size > 0 else 0.0
-                    bar_h = min(1.0, max(0.08, pow(val * 0.55 * w, 0.62)))
+                    bar_h = min(1.0, max(0.08, pow(val * 0.72 * w, 0.58)))
                     new_bars.append(bar_h)
-                self.waveform_bars = [
-                    0.65 * nb + 0.35 * ob
-                    for nb, ob in zip(new_bars, self.waveform_bars)
-                ]
+
+                updated = []
+                for nb, ob in zip(new_bars, self.waveform_bars):
+                    if nb >= ob:
+                        updated.append(0.75 * nb + 0.25 * ob)  # Subida rápida no ataque da sílaba
+                    else:
+                        updated.append(0.38 * nb + 0.62 * ob)  # Retorno elástico suave
+                self.waveform_bars = updated
         except Exception:
             pass

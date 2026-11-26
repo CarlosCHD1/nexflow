@@ -1,6 +1,6 @@
 {
-  "hotkey_codes": [20],
-  "hotkey_label": "CapsLock",
+  "hotkey_codes": [17],
+  "hotkey_label": "Control (Ctrl)",
   "master_toggle_label": "Ctrl + CapsLock",
   "tool_enabled": true,
   "start_with_windows": true,

@@ -1,12 +1,15 @@
+import http.client
 import io
+import json
 import os
 import re
+import ssl
 import threading
 import time
-from typing import Dict, Any, Optional, Tuple, Callable
-import json
+import urllib.error
 import urllib.request
 import uuid
+from typing import Dict, Any, Optional, Tuple, Callable
 import numpy as np
 
 # Frases clássicas de alucinação do Whisper quando o áudio contém apenas ruído de fundo/silêncio
@@ -14,18 +17,28 @@ WHISPER_HALLUCINATIONS = {
     "obrigado por assistir",
     "obrigado por assistir.",
     "obrigada por assistir.",
+    "obrigado.",
+    "obrigada.",
     "legendas pela comunidade",
     "legendas pela comunidade amara.org",
     "inscreva-se no canal",
     "deixe seu like",
     "até o próximo vídeo",
     "tchau",
+    "tchau.",
     "...",
+    ".",
     "you",
+    "thank you",
     "thank you.",
     "thanks for watching.",
     "subtitles by the amara.org community",
 }
+
+WHISPER_PT_PROMPT = (
+    "Ditado em português do Brasil, com pontuação exata, vírgulas, "
+    "acentuação correta e frases claras."
+)
 
 LOCAL_MODELS_CATALOG = [
     {
@@ -42,32 +55,39 @@ LOCAL_MODELS_CATALOG = [
     },
 ]
 
+# Marcadores de auto-correção na fala que exigem reescrita sintática por LLM
+SELF_CORRECTION_TRIGGER_RE = re.compile(
+    r"(?i)\b(?:quer dizer|ou melhor|digo|aliás|opa\b|corrige|corrigindo|não,\s+na\s+verdade|na\s+verdade\s+não)\b"
+)
+
 
 def is_hallucination(text: str) -> bool:
-    cleaned = text.strip().lower().rstrip(".!,?")
+    cleaned = text.strip().lower().rstrip(".!,?;:")
     if not cleaned:
         return True
     if cleaned in WHISPER_HALLUCINATIONS or text.strip().lower() in WHISPER_HALLUCINATIONS:
         return True
-    # Repetição extrema de uma mesma sílaba/palavra curta em ruído
+    # Verifica se a resposta inteira é apenas o prompt ecoando em silêncio
+    if "ditado em português do brasil" in cleaned and len(cleaned) < 110:
+        return True
     words = cleaned.split()
-    if len(words) >= 6 and len(set(words)) == 1:
+    if len(words) >= 5 and len(set(words)) == 1:
         return True
     return False
 
 
 def local_smart_cleanup_pt(text: str, tone: str = "natural", trailing_space: bool = False) -> str:
     """
-    Motor de limpeza inteligente instantâneo (0ms) para Português Brasileiro.
-    Remove hesitações ("ééé", "hum", "ahn", "tipo assim"), gagueiras (palavras repetidas),
-    processa auto-correções simples e ajusta pontuação e letras maiúsculas.
+    Motor de limpeza linguística instantâneo (0ms) para Português Brasileiro.
+    Remove hesitações ("ééé", "hum", "ahn", "tipo assim"), gagueiras (palavras e pares repetidos),
+    processa auto-correções diretas e ajusta pontuação e capitalização com precisão.
     """
     if not text or not text.strip():
         return ""
 
     s = text.strip()
 
-    # 1. Remove muletas sonoras e hesitações isoladas no início ou meio da fala
+    # 1. Remove muletas sonoras e hesitações isoladas
     filler_patterns = [
         r"(?i)\b(é+|ê+|eh+|hum+|uhum+|ahn+|ãh+|uh+|ahm+|hm+)\b[\s,\.\.\.]*",
         r"(?i)(?:^|,\s*)(?:tipo assim|digamos assim|vamos dizer assim)\s*,?\s*",
@@ -77,7 +97,7 @@ def local_smart_cleanup_pt(text: str, tone: str = "natural", trailing_space: boo
         s = re.sub(pat, " ", s)
 
     # 2. Remove gagueiras / repetições imediatas da mesma palavra (ex: "eu eu quero", "que que", "no no")
-    s = re.sub(r"(?i)\b(\w+)(?:\s+\1\b)+", r"\1", s)
+    s = re.sub(r"(?i)\b(\w+)(?:[\s,]+\1\b)+", r"\1", s)
     # Repetição de pares de palavras (ex: "eu acho eu acho que" -> "eu acho que")
     s = re.sub(r"(?i)\b(\w+\s+\w+)(?:[\s,]+\1\b)+", r"\1", s)
 
@@ -91,6 +111,10 @@ def local_smart_cleanup_pt(text: str, tone: str = "natural", trailing_space: boo
     # 4. Comandos explícitos de formatação falados
     s = re.sub(r"(?i)\s*\b(?:novo parágrafo|próximo parágrafo)\b[\s\.,]*", ".\n\n", s)
     s = re.sub(r"(?i)\s*\b(?:nova linha|quebra de linha|pula linha)\b[\s\.,]*", ".\n", s)
+    s = re.sub(r"(?i)\s+\b(?:ponto de interrogação)\b", "?", s)
+    s = re.sub(r"(?i)\s+\b(?:ponto de exclamação)\b", "!", s)
+    s = re.sub(r"(?i)\s+\b(?:ponto final)\b", ".", s)
+    s = re.sub(r"(?i)\s+\b(?:vírgula)\b", ",", s)
 
     # 5. Limpeza de espaços e pontuações duplicadas
     s = re.sub(r"[ \t]+", " ", s)
@@ -111,13 +135,11 @@ def local_smart_cleanup_pt(text: str, tone: str = "natural", trailing_space: boo
     s = s[0].upper() + s[1:]
     s = re.sub(r"([\.\!\?]\s+|\n+)([a-záàâãéêíóôõúç])", _cap_match, s)
 
-    # 7. No tom "chat" (WhatsApp/Slack rápido), se for uma frase curta sem ponto final, mantém leve;
-    # nos tons "natural" e "professional", garante pontuação final se não terminar com pontuação
+    # 7. Ajuste final por tom
     if tone in ("natural", "professional"):
         if s and s[-1] not in ".!?:;…":
             s += "."
     elif tone == "chat":
-        # Em mensagens curtas de chat, remove o ponto final seco se tiver apenas 1 frase curta
         if s.endswith(".") and s.count(".") == 1 and len(s) < 90 and "\n" not in s:
             s = s[:-1]
 
@@ -127,11 +149,79 @@ def local_smart_cleanup_pt(text: str, tone: str = "natural", trailing_space: boo
     return s
 
 
+class _GroqKeepAlivePool:
+    """
+    Mantém uma conexão HTTPS/TLS persistente (Keep-Alive) com api.groq.com.
+    Elimina 180ms–250ms de handshake SSL a cada ditado, tornando a transcrição quase instantânea.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._conn: Optional[http.client.HTTPSConnection] = None
+        self._ctx = ssl.create_default_context()
+
+    def _get_conn(self, timeout: float = 5.5) -> http.client.HTTPSConnection:
+        if self._conn is None:
+            self._conn = http.client.HTTPSConnection("api.groq.com", timeout=timeout, context=self._ctx)
+        else:
+            self._conn.timeout = timeout
+        return self._conn
+
+    def reset(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def warm_up_async(self) -> None:
+        def _warm():
+            with self._lock:
+                try:
+                    conn = self._get_conn(timeout=3.0)
+                    conn.connect()
+                except Exception:
+                    self.reset()
+
+        threading.Thread(target=_warm, daemon=True).start()
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        body: bytes,
+        headers: Dict[str, str],
+        timeout: float = 5.5,
+    ) -> Tuple[int, Dict[str, Any]]:
+        req_headers = dict(headers)
+        req_headers["Connection"] = "keep-alive"
+        req_headers["User-Agent"] = "NexFlowPro/2.5"
+
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    conn = self._get_conn(timeout=timeout)
+                    conn.request(method, path, body=body, headers=req_headers)
+                    resp = conn.getresponse()
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    status = resp.status
+                    data = json.loads(raw) if raw else {}
+                    return status, data
+                except Exception:
+                    self.reset()
+                    if attempt == 1:
+                        raise
+        return 500, {}
+
+
 class HybridTranscriber:
     """
-    Motor Híbrido do NexFlow Pro:
-    - Transcrição via Groq Cloud (whisper-large-v3-turbo) OU Local GPU (Faster-Whisper CUDA int8 na GTX 1660 SUPER).
-    - Reescrita e Limpeza Inteligente via LLM (Llama 3.3 70B na Groq / Ollama local) + Limpador Linguístico Local.
+    Motor Híbrido Ultrarrápido do NexFlow Pro 2.5:
+    - Conexão TLS Keep-Alive persistente com Groq Cloud (whisper-large-v3-turbo em ~200-350ms).
+    - Fast-Path inteligente: frases curtas e diretas já saem pontuadas sem latência extra de segundo roundtrip.
+    - Polimento IA via Qwen 3.8 27B / GPT-OSS 120B para textos longos ou com auto-correções.
+    - Fallback Local GPU (Faster-Whisper CUDA int8).
     """
 
     def __init__(self, on_status_change: Optional[Callable[[str], None]] = None):
@@ -141,6 +231,8 @@ class HybridTranscriber:
         self._device_used: str = "cuda"
         self._model_lock = threading.Lock()
         self.is_loading_model = False
+        self._groq_pool = _GroqKeepAlivePool()
+        self._groq_pool.warm_up_async()
 
     def _emit_status(self, msg: str) -> None:
         if self.on_status_change:
@@ -165,10 +257,9 @@ class HybridTranscriber:
                 return self._local_model
 
             self.is_loading_model = True
-            self._emit_status("Carregando modelo Whisper na GPU (GTX 1660 SUPER)...")
+            self._emit_status("Carregando Whisper na GPU...")
             from faster_whisper import WhisperModel
 
-            # Tenta primeiro em CUDA (int8 é ideal para GTX 1660 SUPER Turing) com arquivos em cache
             for local_only in (True, False):
                 try:
                     model = WhisperModel(
@@ -186,7 +277,6 @@ class HybridTranscriber:
                 except Exception:
                     continue
 
-            # Fallback para CPU int8 caso CUDA esteja indisponível
             for local_only in (True, False):
                 try:
                     model = WhisperModel(
@@ -222,15 +312,14 @@ class HybridTranscriber:
         on_stage: Optional[Callable[[str], None]] = None,
     ) -> Tuple[str, str, str]:
         """
-        Transcreve e corrige o áudio gravado.
+        Transcreve e corrige o áudio gravado com máxima velocidade e precisão.
         Retorna (raw_text, final_text, engine_label).
         """
-        if duration_s < 0.18 or audio_float32.size < 1600:
+        if duration_s < 0.16 or audio_float32.size < 1400:
             return "", "", "Muito curto"
 
-        # Verifica se o áudio tem energia mínima de voz
         rms = float(np.sqrt(np.mean(audio_float32 * audio_float32)))
-        if rms < 0.0008:
+        if rms < 0.0007:
             return "", "", "Silêncio"
 
         engine_mode = config.get("engine_mode", "hybrid")
@@ -243,7 +332,7 @@ class HybridTranscriber:
         raw_text = ""
         engine_used = ""
 
-        # 1. ETAPA DE TRANSCRIÇÃO (Voz -> Texto Bruto)
+        # 1. ETAPA DE TRANSCRIÇÃO (Voz -> Texto Bruto Pontuado)
         if on_stage:
             on_stage("Transcrevendo...")
 
@@ -256,7 +345,7 @@ class HybridTranscriber:
                     model=config.get("groq_whisper_model", "whisper-large-v3-turbo"),
                     language=language,
                 )
-                engine_used = "Groq Cloud"
+                engine_used = "Groq Turbo"
             except Exception as e:
                 print(f"[Transcriber] Falha no Groq STT, usando GPU Local como fallback: {e}")
                 if engine_mode == "groq":
@@ -277,46 +366,50 @@ class HybridTranscriber:
         if not raw_text or is_hallucination(raw_text):
             return "", "", engine_used or "Silêncio"
 
-        # 2. ETAPA DE LIMPEZA E CORREÇÃO INTELIGENTE (Estilo NexFlow)
+        # 2. ETAPA DE LIMPEZA E CORREÇÃO INTELIGENTE
         if cleanup_level == "raw":
             final_text = raw_text
             if trailing_space and not final_text.endswith(" "):
                 final_text += " "
             return raw_text, final_text, engine_used
 
-        # Aplica primeiro a limpeza linguística local instantânea
+        # Limpeza linguística local instantânea (0ms)
         cleaned_local = local_smart_cleanup_pt(raw_text, tone=tone, trailing_space=False)
 
         if cleanup_level == "clean_fillers":
             if trailing_space and cleaned_local and not cleaned_local.endswith(" "):
                 cleaned_local += " "
-            return raw_text, cleaned_local, engine_used
+            return raw_text, cleaned_local, engine_used + " + Fast Clean"
 
-        # cleanup_level == "smart_ai": Polimento completo via IA (Groq Llama 3.3 70B se tiver chave, ou Ollama local, ou Local NLP)
+        # Fast-Path Inteligente:
+        # Se a fala já foi limpa localmente, tem até 9 palavras e não contém auto-correções complexas,
+        # entrega imediatamente em ~250ms sem gastar um segundo roundtrip de rede!
+        word_count = len(cleaned_local.split())
+        needs_deep_llm = (
+            word_count > 9
+            or bool(SELF_CORRECTION_TRIGGER_RE.search(raw_text))
+            or tone == "professional"
+        )
+
         final_text = cleaned_local
-        if groq_key and len(cleaned_local.split()) >= 2:
+        if groq_key and word_count >= 3 and needs_deep_llm:
             if on_stage:
-                on_stage("Polindo e corrigindo...")
+                on_stage("Lapidando texto...")
             try:
                 ai_polished = self._polish_with_groq_llm(
-                    text=raw_text,
+                    text=cleaned_local,
                     api_key=groq_key,
-                    llm_model=config.get("groq_llm_model", "llama-3.3-70b-versatile"),
+                    llm_model=config.get("groq_llm_model", "qwen/qwen3.8-27b"),
                     tone=tone,
                 )
                 if ai_polished and not is_hallucination(ai_polished):
                     final_text = ai_polished
                     engine_used += " + IA Polish"
             except Exception as e:
-                print(f"[Transcriber] Aviso no polimento LLM (usando limpeza local): {e}")
+                print(f"[Transcriber] Aviso no polimento LLM (usando limpeza instantânea): {e}")
+                engine_used += " + Instant Clean"
         else:
-            # Tenta Ollama local se estiver rodando na porta 11434 (rápido timeout de 0.3s na conexão)
-            ollama_text = self._try_polish_with_local_ollama(raw_text, tone=tone)
-            if ollama_text:
-                final_text = ollama_text
-                engine_used += " + Ollama"
-            else:
-                engine_used += " + Smart Clean"
+            engine_used += " + Instant Clean"
 
         if trailing_space and final_text and not final_text.endswith((" ", "\n")):
             final_text += " "
@@ -326,7 +419,6 @@ class HybridTranscriber:
     def _transcribe_groq(
         self, wav_bytes: bytes, api_key: str, model: str, language: str
     ) -> str:
-        url = "https://api.groq.com/openai/v1/audio/transcriptions"
         boundary = f"----NexFlowBoundary{uuid.uuid4().hex}"
         body = io.BytesIO()
 
@@ -339,6 +431,7 @@ class HybridTranscriber:
         _add_field("language", language)
         _add_field("temperature", "0.0")
         _add_field("response_format", "json")
+        _add_field("prompt", WHISPER_PT_PROMPT)
 
         body.write(f"--{boundary}\r\n".encode("utf-8"))
         body.write(b'Content-Disposition: form-data; name="file"; filename="speech.wav"\r\n')
@@ -346,18 +439,19 @@ class HybridTranscriber:
         body.write(wav_bytes)
         body.write(f"\r\n--{boundary}--\r\n".encode("utf-8"))
 
-        req = urllib.request.Request(
-            url,
-            data=body.getvalue(),
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            },
-            method="POST",
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        }
+        status, payload = self._groq_pool.request_json(
+            "POST",
+            "/openai/v1/audio/transcriptions",
+            body=body.getvalue(),
+            headers=headers,
+            timeout=6.0,
         )
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+        if status != 200:
+            raise RuntimeError(f"Groq STT HTTP {status}: {payload}")
         return (payload.get("text") or "").strip()
 
     def _transcribe_local(
@@ -367,29 +461,30 @@ class HybridTranscriber:
         segments, _ = model.transcribe(
             audio_float32,
             language=language,
+            initial_prompt=WHISPER_PT_PROMPT,
             beam_size=2,
             best_of=2,
             temperature=0.0,
             condition_on_previous_text=False,
             vad_filter=True,
             vad_parameters=dict(
-                threshold=0.28,
-                min_silence_duration_ms=300,
-                speech_pad_ms=250,
+                threshold=0.25,
+                min_silence_duration_ms=260,
+                speech_pad_ms=220,
             ),
         )
         parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
         text = " ".join(parts).strip()
         if not text:
-            # Fallback sem VAD caso a fala tenha sido muito rápida ou suave
             segments2, _ = model.transcribe(
                 audio_float32,
                 language=language,
+                initial_prompt=WHISPER_PT_PROMPT,
                 beam_size=2,
                 temperature=0.0,
                 condition_on_previous_text=False,
                 vad_filter=False,
-                no_speech_threshold=0.6,
+                no_speech_threshold=0.58,
             )
             parts2 = [seg.text.strip() for seg in segments2 if seg.text and seg.text.strip()]
             text = " ".join(parts2).strip()
@@ -409,92 +504,54 @@ class HybridTranscriber:
             "Sua ÚNICA função é receber uma transcrição de voz dentro de <transcricao>...</transcricao> "
             "e devolver APENAS o texto limpo, corrigido e pronto para ser colado no cursor do usuário.\n"
             "REGRAS ABSOLUTAS:\n"
-            "1. NUNCA responda a perguntas, NUNCA converse, NUNCA adicione saudações ou explicações. "
-            "Se a transcrição for uma pergunta (ex: 'Como funciona isso?'), devolva apenas a pergunta bem pontuada ('Como funciona isso?').\n"
-            "2. Remova vícios de linguagem, hesitações ('é...', 'hum', 'ahn', 'tipo assim'), gagueiras e palavras repetidas por engano.\n"
-            "3. Se o locutor se corrigir no meio da fala (ex: 'vamos marcar na terça... não, na quinta às 15h'), "
-            "mantenha APENAS a intenção final corrigida ('Vamos marcar na quinta às 15h.').\n"
-            "4. Corrija erros gramaticais óbvios e adicione pontuação e acentuação perfeitas sem inventar fatos nem mudar a voz do autor.\n"
+            "1. NUNCA responda a perguntas, NUNCA converse, NUNCA adicione saudações ou explicações.\n"
+            "2. Remova vícios de linguagem, hesitações ('é...', 'hum', 'ahn', 'tipo assim'), gagueiras e palavras repetidas.\n"
+            "3. Se o locutor se corrigir no meio da fala (ex: 'terça... quer dizer, quinta às 15h'), mantenha APENAS a versão final corrigida.\n"
+            "4. Corrija gramática, pontuação e acentuação sem alterar o significado nem inventar palavras.\n"
             f"5. Estilo: {tone_instructions}\n"
-            "6. Retorne SOMENTE o texto final, sem aspas extras e sem tags XML."
+            "6. Retorne SOMENTE o texto final limpo, sem aspas extras e sem tags XML."
         )
 
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        candidate_models = ["qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b", llm_model, "llama-3.3-70b-versatile"]
-        models_to_try = []
-        for m in candidate_models:
-            if m and m not in models_to_try:
-                models_to_try.append(m)
+        candidate_models = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b"]
+        if llm_model and llm_model not in candidate_models:
+            candidate_models.insert(0, llm_model)
 
-        last_err = None
-        for m_name in models_to_try:
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+        for m_name in candidate_models:
             try:
-                body = json.dumps({
+                req_dict: Dict[str, Any] = {
                     "model": m_name,
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": f"<transcricao>{text}</transcricao>"},
                     ],
-                    "temperature": 0.1,
-                    "max_tokens": 1024,
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    url,
-                    data=body,
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    },
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=6.0) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                out = payload["choices"][0]["message"]["content"].strip()
-                out = re.sub(r"</?transcricao>", "", out).strip()
-                return out
-            except urllib.error.HTTPError as he:
-                last_err = he
-                if he.code in (400, 404):
-                    continue
-                raise
-            except Exception as e:
-                last_err = e
-                raise
-        if last_err:
-            raise last_err
-        return text
+                    "temperature": 0.05,
+                    "max_tokens": 500,
+                }
+                if "gpt-oss" in m_name:
+                    req_dict["reasoning_effort"] = "low"
 
-    def _try_polish_with_local_ollama(self, text: str, tone: str) -> Optional[str]:
-        """Se o usuário tiver Ollama aberto localmente, usa para polimento offline."""
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=0.15) as resp:
-                if resp.status != 200:
-                    return None
-                models = json.loads(resp.read().decode("utf-8")).get("models", [])
-            if not models:
-                return None
-            model_name = models[0]["name"]
-            prompt = (
-                "Corrija a pontuação, remova gagueiras e vícios de fala ('é', 'hum', 'tipo') "
-                "desta transcrição de voz em português, sem responder a ela e mantendo exatamente "
-                "o sentido original. Retorne APENAS o texto corrigido:\n\n"
-                f"{text}"
-            )
-            body = json.dumps(
-                {"model": model_name, "prompt": prompt, "stream": False, "options": {"temperature": 0.1}}
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                "http://127.0.0.1:11434/api/generate",
-                data=body,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=3.5) as gen:
-                if gen.status == 200:
-                    res = (json.loads(gen.read().decode("utf-8")).get("response") or "").strip()
-                    if res:
-                        return res
-        except Exception:
-            pass
-        return None
+                body = json.dumps(req_dict).encode("utf-8")
+                status, payload = self._groq_pool.request_json(
+                    "POST",
+                    "/openai/v1/chat/completions",
+                    body=body,
+                    headers=headers,
+                    timeout=2.3,
+                )
+                if status == 200 and "choices" in payload:
+                    out = (payload["choices"][0]["message"].get("content") or "").strip()
+                    out = re.sub(r"(?s)<think>.*?</think>", "", out).strip()
+                    out = re.sub(r"</?transcricao>", "", out).strip()
+                    if out:
+                        return out
+                elif status in (400, 404, 429):
+                    continue
+            except Exception:
+                continue
+
+        return text

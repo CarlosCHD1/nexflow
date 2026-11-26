@@ -15,7 +15,7 @@ HISTORY_PATH = BASE_DIR / "history.json"
 AUDIO_HISTORY_PATH = BASE_DIR / "audio_recordings.json"
 
 APP_NAME = "NexFlow"
-APP_VERSION = "2.0 Pro"
+APP_VERSION = "2.5 Pro"
 APP_TAGLINE = "Ditado Inteligente por Voz & Gravador Studio com IA"
 
 
@@ -53,11 +53,11 @@ def get_resource_path(relative_path: str) -> Path:
 
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    # Atalho padrão de 1 única tecla: CapsLock (0x14)
-    # Quando a ferramenta está ativa, o CapsLock grava voz sem ativar LETRAS MAIÚSCULAS.
-    # Apertando Ctrl + CapsLock você desativa/ativa a ferramenta para usar o CapsLock normal!
-    "hotkey_codes": [0x14],  # VK_CAPITAL (CapsLock)
-    "hotkey_label": "CapsLock",
+    # Atalho padrão de 1 única tecla: Control (0x11)
+    # Permite segurar Control para falar (Push-to-Talk) ou dar 1 toque rápido em Control (Mãos-Livres),
+    # sem interferir em atalhos normais como Ctrl+C, Ctrl+V, Ctrl+Z ou Ctrl+Clique!
+    "hotkey_codes": [0x11],  # VK_CONTROL (Control)
+    "hotkey_label": "Control (Ctrl)",
     "master_toggle_label": "Ctrl + CapsLock",
     "tool_enabled": True,
     "start_with_windows": True,

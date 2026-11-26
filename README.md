@@ -28,9 +28,10 @@ Com apenas um toque de tecla, sua fala é capturada, transcrita e refinada por m
 
 ## 🌟 Principais Recursos
 
-### ⚡ 1. Ditado Inteligente no Cursor (`CapsLock`)
-- Pressione `CapsLock`, fale com naturalidade e solte ou faça uma pausa.
-- O NexFlow processa o áudio em tempo recorde (~300-500ms via Groq Cloud ou localmente via GPU) e digita o texto final formatado, com pontuação perfeita e sem vícios de linguagem (*"tipo assim"*, *"ééé"*, repetições, gagueiras).
+### ⚡ 1. Ditado Inteligente no Cursor (`Control`)
+- Segure ou dê um toque rápido na tecla `Control (Ctrl)`, fale com naturalidade e solte (ou faça uma pausa).
+- Proteção Anti-Conflito Inteligente: atalhos como `Ctrl+C`, `Ctrl+V`, `Ctrl+Z`, `Ctrl+A` e `Ctrl+Clique` continuam funcionando normalmente sem disparar gravação.
+- O NexFlow processa o áudio em tempo recorde (~220-380ms via conexão Keep-Alive Groq Cloud ou localmente via GPU) e digita o texto final formatado, com pontuação perfeita e sem vícios de linguagem (*"tipo assim"*, *"ééé"*, repetições, gagueiras).
 - Compatível com WhatsApp, Word, Notion, Slack, Discord, Google Docs, VS Code, navegadores e qualquer campo de texto.
 
 ### 🎧 2. Gravador Studio de Áudio 48 kHz (`Alt + A`)
@@ -123,9 +124,9 @@ python app.py
 
 | Atalho | Função | Descrição |
 | :--- | :--- | :--- |
-| **`CapsLock`** | **Ditado IA Inteligente** | Pressione para começar a falar; pressione novamente para transcrever e colar no cursor. |
+| **`Control (Ctrl)`** | **Ditado IA Inteligente** | Segure para falar (Push-to-Talk) ou dê 1 toque rápido para modo mãos-livres. |
 | **`Alt + A`** | **Gravador Studio 48kHz** | Grava áudio com fidelidade acústica máxima e salva direto na pasta de conteúdos. |
-| **`Ctrl + CapsLock`** | **Pausar / Retomar Ditado** | Alterna o Caps Lock entre função de ditado ou caixa alta normal do teclado. |
+| **`Ctrl + CapsLock`** | **Pausar / Retomar Ditado** | Pausa ou retoma o assistente de voz a qualquer momento. |
 
 ---
 

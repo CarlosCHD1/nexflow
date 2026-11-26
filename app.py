@@ -91,6 +91,9 @@ class NexFlowApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.config: Dict[str, Any] = load_config()
+        # Garante que a ferramenta sempre inicie ativa ao abrir o NexFlow
+        self.config["tool_enabled"] = True
+        save_config(self.config)
         self.history: List[Dict[str, Any]] = load_history()
         self.audio_history: List[Dict[str, Any]] = load_audio_history()
         self.mics = list_microphones()
@@ -121,18 +124,18 @@ class NexFlowApp:
             on_position_changed=self._on_pill_moved,
             initial_x=self.config.get("pill_x"),
             initial_y=self.config.get("pill_y"),
-            hotkey_label=self.config.get("hotkey_label", "CapsLock"),
+            hotkey_label=self.config.get("hotkey_label", "Control (Ctrl)"),
             visibility_mode=self.config.get("pill_visibility", "always"),
         )
         self.pill.update_preferences(
-            hotkey_label=self.config.get("hotkey_label", "CapsLock"),
+            hotkey_label=self.config.get("hotkey_label", "Control (Ctrl)"),
             visibility_mode=self.config.get("pill_visibility", "always"),
             tool_enabled=bool(self.config.get("tool_enabled", True)),
         )
 
         # Inicia o listener global de atalhos de teclado (Windows / Mac / Linux)
         self.hotkey_listener = GlobalHotkeyListener(
-            get_hotkey_codes=lambda: self.config.get("hotkey_codes", [0x14]),
+            get_hotkey_codes=lambda: self.config.get("hotkey_codes", [0x11]),
             get_hotkey_mode=lambda: self.config.get("hotkey_mode", "smart"),
             on_start_recording=self._on_hotkey_start,
             on_stop_recording=self._on_hotkey_stop,
@@ -140,6 +143,7 @@ class NexFlowApp:
             on_toggle_locked=self._on_hotkey_locked,
             on_master_toggle=self._on_master_toggle,
             on_toggle_audio_recording=self._on_toggle_audio_recording,
+            on_silent_abort=self._on_hotkey_silent_abort,
             initial_tool_enabled=bool(self.config.get("tool_enabled", True)),
         )
         self.hotkey_listener.start()
@@ -359,11 +363,30 @@ class NexFlowApp:
 
         tk.Label(
             test_hdr,
-            text="🎙️ Campo de Teste Rápido (Clique abaixo, aperte seu atalho e fale!):",
+            text="🎙️ Campo de Teste Rápido (Segure ou dê 1 toque em Control e fale!):",
             font=("Segoe UI Semibold", 9),
             fg=self.TEXT_PRIMARY,
             bg=self.BG_CARD,
         ).pack(side="left")
+
+        # Visualizador de ondas ao vivo integrado no painel principal
+        self.cv_live_wave = tk.Canvas(
+            test_hdr,
+            width=120,
+            height=20,
+            bg=self.BG_CARD,
+            highlightthickness=0,
+            bd=0,
+        )
+        self.cv_live_wave.pack(side="left", padx=(14, 0))
+        self.lbl_live_rec_state = tk.Label(
+            test_hdr,
+            text="● Pronto",
+            font=("Segoe UI Semibold", 8),
+            fg=self.SUCCESS,
+            bg=self.BG_CARD,
+        )
+        self.lbl_live_rec_state.pack(side="left", padx=(6, 0))
 
         tk.Button(
             test_hdr,
@@ -394,7 +417,7 @@ class NexFlowApp:
         self.txt_playground.pack(fill="x", pady=(0, 6))
         self.txt_playground.insert(
             "1.0",
-            "Pressione seu atalho (CapsLock) e comece a falar. O texto corrigido pela IA será inserido aqui instantaneamente!",
+            "Segure ou dê 1 toque na tecla Control (Ctrl) e comece a falar. O texto corrigido pela IA será inserido aqui instantaneamente!",
         )
         self.txt_playground.bind("<FocusIn>", self._clear_placeholder_on_focus)
         self._placeholder_active = True
@@ -424,6 +447,41 @@ class NexFlowApp:
         self.lst_history.pack(fill="x", pady=(3, 0))
         self.lst_history.bind("<Double-Button-1>", self._on_history_double_click)
         self._refresh_history_list()
+        self._tick_dashboard_visualizer()
+
+    def _tick_dashboard_visualizer(self) -> None:
+        """Anima o equalizador de voz ao vivo no painel principal quando a janela está aberta."""
+        try:
+            if self.root.winfo_viewable() and hasattr(self, "cv_live_wave"):
+                self.cv_live_wave.delete("all")
+                bars = self.recorder.waveform_bars
+                is_rec = self.recorder.is_recording
+                w, h = 120, 20
+                cy = h // 2
+                n = 9
+                gap = 11
+                start_x = 14
+                for i in range(n):
+                    val = bars[i] if (is_rec and i < len(bars)) else 0.12
+                    bh = max(3, int(val * 17))
+                    bx = start_x + i * gap
+                    col = "#A855F7" if not is_rec else ("#38BDF8" if val > 0.45 else "#C084FC")
+                    if getattr(self, "_is_recording_audio", False):
+                        col = "#F43F5E"
+                    self.cv_live_wave.create_line(
+                        bx, cy - bh // 2, bx, cy + bh // 2, fill=col, width=4, capstyle="round"
+                    )
+                if is_rec:
+                    dur = self.recorder.get_duration()
+                    self.lbl_live_rec_state.configure(text=f"● Ouvindo ({dur:.1f}s)", fg="#38BDF8")
+                elif self._is_processing:
+                    self.lbl_live_rec_state.configure(text="✦ Transcrevendo IA...", fg="#A78BFA")
+                else:
+                    self.lbl_live_rec_state.configure(text="● Pronto (Control)", fg=self.SUCCESS)
+        except Exception:
+            pass
+        delay = 30 if (self.recorder.is_recording or self._is_processing) else 150
+        self.root.after(delay, self._tick_dashboard_visualizer)
 
     def _switch_tab(self, tab_key: str) -> None:
         self._active_tab = tab_key
@@ -462,10 +520,10 @@ class NexFlowApp:
             stats_row, 0, "PALAVRAS DITADAS", f"{self.config.get('stats_total_words', 0)}"
         )
         self.lbl_stat_shortcut = self._create_stat_box(
-            stats_row, 1, "ATALHO ATIVO", self.config.get("hotkey_label", "CapsLock")
+            stats_row, 1, "ATALHO ATIVO", self.config.get("hotkey_label", "Control (Ctrl)")
         )
         self.lbl_stat_speed = self._create_stat_box(
-            stats_row, 2, "LATÊNCIA / MOTOR", "Pronto (< 0.4s)"
+            stats_row, 2, "LATÊNCIA / MOTOR", "Turbo (< 0.3s)"
         )
 
         grid_frame = tk.Frame(self.frame_dictation, bg=self.BG_MAIN)
@@ -485,8 +543,8 @@ class NexFlowApp:
 
         preset_labels = [p["label"] for p in HOTKEY_PRESETS]
         self.cmb_hotkey = ttk.Combobox(hk_row, values=preset_labels, state="readonly", style="Dark.TCombobox", width=22)
-        current_codes = self.config.get("hotkey_codes", [0x14])
-        matched_preset = next((p["label"] for p in HOTKEY_PRESETS if p["codes"] == current_codes), f"Personalizado: {self.config.get('hotkey_label', 'CapsLock')}")
+        current_codes = self.config.get("hotkey_codes", [0x11])
+        matched_preset = next((p["label"] for p in HOTKEY_PRESETS if p["codes"] == current_codes), f"Personalizado: {self.config.get('hotkey_label', 'Control (Ctrl)')}")
         self.cmb_hotkey.set(matched_preset)
         self.cmb_hotkey.pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.cmb_hotkey.bind("<<ComboboxSelected>>", self._on_preset_hotkey_selected)
@@ -511,7 +569,7 @@ class NexFlowApp:
 
         tk.Label(
             left_card,
-            text="💡 Dica de Ouro: Pressione Ctrl + CapsLock para pausar/retomar a ferramenta quando precisar usar o CapsLock tradicional para maiúsculas.",
+            text="💡 Proteção Anti-Conflito Ativa: Com a tecla Control (Ctrl), você pode segurar Ctrl para falar ou dar 1 toque rápido para mãos-livres. Atalhos normais como Ctrl+C, Ctrl+V, Ctrl+Z e Ctrl+Clique continuam funcionando perfeitamente sem disparar gravação!",
             font=("Segoe UI", 8),
             fg="#A78BFA",
             bg=self.BG_CARD,
@@ -988,6 +1046,11 @@ class NexFlowApp:
         self.recorder.cancel()
         play_sound_cue("cancel", enabled=self.config.get("sound_feedback", True))
         self.root.after(0, lambda: self.pill.set_state("cancelled", "✕ Ditado cancelado", auto_revert_s=1.0))
+
+    def _on_hotkey_silent_abort(self) -> None:
+        """Aborta silenciosamente quando o usuário pressiona Ctrl + outra tecla (ex: Ctrl+C / Ctrl+V)."""
+        self.recorder.cancel()
+        self.root.after(0, lambda: self.pill.set_state("idle"))
 
     def _trigger_stop_from_ui(self) -> None:
         if getattr(self, "_is_recording_audio", False):
