@@ -69,11 +69,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "local_model": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
     # Chave gratuita da Groq (console.groq.com)
     "groq_api_key": "",
+    # Chaves adicionais para Rotação Inteligente (OpenRouter Free First -> DeepSeek / Gemini / OpenAI Fallback)
+    "openrouter_api_key": "",
+    "deepseek_api_key": "",
+    "gemini_api_key": "",
+    "openai_api_key": "",
     # Modelo de voz na Groq
     "groq_whisper_model": "whisper-large-v3-turbo",
     # Modelo LLM na Groq para limpeza e correção
     "groq_llm_model": "qwen/qwen3.8-27b",
-    # Nível de limpeza inteligente: "smart_ai" (Correção completa + limpeza), "clean_fillers" (Limpeza leve), "raw" (Literal)
+    # Nível de limpeza inteligente: "smart_ai" (Correção completa + limpeza), "prompt_mode" (Modo Prompt), "clean_fillers" (Limpeza leve), "raw" (Literal)
     "cleanup_level": "smart_ai",
     # Tom do texto: "natural" (Natural e direto), "professional" (Profissional/Formal), "chat" (Mensagem rápida/WhatsApp)
     "writing_tone": "natural",

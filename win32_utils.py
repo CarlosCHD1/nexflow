@@ -614,8 +614,8 @@ class GlobalHotkeyListener:
         dispara gravação por engano!
     """
 
-    SMART_HOLD_THRESHOLD_S = 0.34
-    MODIFIER_CHORD_GRACE_S = 0.115  # 115ms para distinguir Ctrl sozinho de Ctrl+C / Ctrl+V
+    SMART_HOLD_THRESHOLD_S = 0.32
+    MODIFIER_CHORD_GRACE_S = 0.055  # 55ms ultra-rápido para não comer a 1ª palavra, mantendo proteção Ctrl+C/Ctrl+V
 
     def __init__(
         self,

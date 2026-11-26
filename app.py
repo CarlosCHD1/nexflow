@@ -1,6 +1,6 @@
 """
-NexFlow — Ditado Inteligente por Voz com IA & Gravador Studio Broadcast
-Design Minimalista Nexbrand (Preto Grafite, Laranja Vivo e Bege Clarinho).
+NexFlow — Ditado Inteligente por Voz, Modo Prompt & Gravador Studio
+Design Minimalista Nexbrand (Preto Grafite, Laranja Vivo e Bege Clarinho) com Abas Funcionais e Modo Configurações (⚙️).
 """
 
 import ctypes
@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 import webbrowser
 from pathlib import Path
 from typing import Dict, Any, List
@@ -25,15 +25,17 @@ from config import (
     get_resource_path,
     get_audios_dir,
     add_audio_recording_entry,
+    load_audio_history,
 )
-from audio_recorder import AudioRecorder
-from transcriber import HybridTranscriber
+from audio_recorder import AudioRecorder, list_microphones
+from transcriber import HybridTranscriber, OPENROUTER_FREE_MODELS
 from win32_utils import (
     GlobalHotkeyListener,
     HOTKEY_PRESETS,
     capture_custom_hotkey,
     get_foreground_window,
     play_sound_cue,
+    set_clipboard_text,
 )
 from floating_pill import FloatingPillOverlay
 from platform_adapter import (
@@ -77,8 +79,12 @@ class NexFlowApp:
         self.config["tool_enabled"] = True
         save_config(self.config)
         self.history: List[Dict[str, Any]] = load_history()
+        self.audio_history: List[Dict[str, Any]] = load_audio_history()
+        self.mics = list_microphones()
         self._is_recording_audio = False
-        self._audio_rec_folder = get_audios_dir()
+        saved_folder = (self.config.get("audio_recorder_folder") or "").strip()
+        self._audio_rec_folder = Path(saved_folder) if saved_folder else get_audios_dir()
+        self._active_tab = "dictation"
 
         configure_startup_cross_platform(bool(self.config.get("start_with_windows", True)))
 
@@ -88,7 +94,7 @@ class NexFlowApp:
         self._target_hwnd: int = 0
 
         self._setup_main_window()
-        self._build_minimalist_ui()
+        self._build_functional_minimalist_ui()
 
         self.pill = FloatingPillOverlay(
             root=self.root,
@@ -104,11 +110,7 @@ class NexFlowApp:
             hotkey_label=self.config.get("hotkey_label", "Control (Ctrl)"),
             visibility_mode=self.config.get("pill_visibility", "always"),
         )
-        self.pill.update_preferences(
-            hotkey_label=self.config.get("hotkey_label", "Control (Ctrl)"),
-            visibility_mode=self.config.get("pill_visibility", "always"),
-            tool_enabled=True,
-        )
+        self._sync_pill_preferences()
 
         self.hotkey_listener = GlobalHotkeyListener(
             get_hotkey_codes=lambda: self.config.get("hotkey_codes", [0x11]),
@@ -132,11 +134,20 @@ class NexFlowApp:
         if not is_activated():
             self.root.after(350, self.show_activation_dialog)
 
+    def _sync_pill_preferences(self) -> None:
+        if hasattr(self, "pill"):
+            self.pill.update_preferences(
+                hotkey_label=self.config.get("hotkey_label", "Control (Ctrl)"),
+                visibility_mode=self.config.get("pill_visibility", "always"),
+                tool_enabled=bool(self.config.get("tool_enabled", True)),
+                active_mode=self.config.get("cleanup_level", "smart_ai"),
+            )
+
     def _setup_main_window(self) -> None:
         self.root.title(APP_NAME)
-        w, h = 480, 520
+        w, h = 560, 620
         self.root.geometry(f"{w}x{h}")
-        self.root.minsize(450, 490)
+        self.root.minsize(520, 580)
         self.root.configure(bg=self.BG_MAIN)
 
         try:
@@ -180,15 +191,15 @@ class NexFlowApp:
             selectforeground=[("readonly", self.CREAM)],
         )
 
-    def _build_minimalist_ui(self) -> None:
-        main = tk.Frame(self.root, bg=self.BG_MAIN, padx=24, pady=20)
+    def _build_functional_minimalist_ui(self) -> None:
+        main = tk.Frame(self.root, bg=self.BG_MAIN, padx=22, pady=16)
         main.pack(fill="both", expand=True)
 
         # ------------------------------------------------------------------
-        # 1. CABEÇALHO MINIMALISTA
+        # 1. TOPO: LOGO + STATUS + MEDIDOR DE VOZ + ÍCONE ⚙️ CONFIGURAÇÕES
         # ------------------------------------------------------------------
         hdr = tk.Frame(main, bg=self.BG_MAIN)
-        hdr.pack(fill="x", pady=(0, 18))
+        hdr.pack(fill="x", pady=(0, 12))
 
         title_left = tk.Frame(hdr, bg=self.BG_MAIN)
         title_left.pack(side="left")
@@ -207,21 +218,16 @@ class NexFlowApp:
 
         self.lbl_status_pill = tk.Label(
             title_left,
-            text="Pronto",
+            text="● Pronto (Control)",
             font=("Segoe UI Semibold", 8),
-            fg=self.TEXT_SECONDARY,
+            fg=self.CREAM,
             bg=self.BG_CARD,
-            padx=8,
-            pady=2,
+            padx=9,
+            pady=3,
         )
         self.lbl_status_pill.pack(side="left", padx=(10, 0))
 
-        # Mini equalizador ao vivo no topo
-        self.cv_live_wave = tk.Canvas(
-            hdr, width=76, height=18, bg=self.BG_MAIN, highlightthickness=0, bd=0
-        )
-        self.cv_live_wave.pack(side="right", padx=(8, 0))
-
+        # Botão Ocultar p/ Pílula
         tk.Button(
             hdr,
             text="Ocultar",
@@ -232,257 +238,714 @@ class NexFlowApp:
             activeforeground=self.CREAM,
             bd=0,
             padx=10,
-            pady=4,
+            pady=5,
             cursor="hand2",
             command=self.minimize_to_pill,
         ).pack(side="right")
 
-        # ------------------------------------------------------------------
-        # 2. MODOS DE PODER (Seletor Direto em 1 Clique)
-        # ------------------------------------------------------------------
-        card_power = tk.Frame(
-            main, bg=self.BG_CARD, padx=16, pady=14, highlightthickness=1, highlightbackground=self.BORDER_COL
-        )
-        card_power.pack(fill="x", pady=(0, 12))
-
-        tk.Label(
-            card_power,
-            text="MODO DE PODER",
-            font=("Segoe UI Semibold", 8),
-            fg=self.TEXT_MUTED,
+        # Botão de Ícone ⚙️ Configurações Rápido no Topo
+        self.btn_top_gear = tk.Button(
+            hdr,
+            text="⚙️",
+            font=("Segoe UI", 11),
             bg=self.BG_CARD,
-        ).pack(anchor="w", pady=(0, 8))
+            fg=self.CREAM,
+            activebackground=self.ACCENT,
+            activeforeground="#FFFFFF",
+            bd=0,
+            padx=8,
+            pady=2,
+            cursor="hand2",
+            command=lambda: self._switch_tab("settings"),
+        )
+        self.btn_top_gear.pack(side="right", padx=(0, 6))
 
-        modes_row = tk.Frame(card_power, bg=self.BG_CARD)
-        modes_row.pack(fill="x")
-        for i in range(3):
-            modes_row.columnconfigure(i, weight=1)
+        self.cv_live_wave = tk.Canvas(
+            hdr, width=72, height=18, bg=self.BG_MAIN, highlightthickness=0, bd=0
+        )
+        self.cv_live_wave.pack(side="right", padx=(0, 8))
 
-        self._power_buttons: Dict[str, tk.Button] = {}
-        power_options = [
-            ("smart_ai", "⚡ Inteligente IA"),
-            ("clean_fillers", "✨ Limpeza Rápida"),
-            ("raw", "🎙️ Literal"),
+        # ------------------------------------------------------------------
+        # 2. BARRA DE NAVEGAÇÃO FUNCIONAL (4 MODOS CLAROS COM ⚙️ CONFIGURAÇÕES)
+        # ------------------------------------------------------------------
+        nav_bar = tk.Frame(
+            main, bg=self.BG_CARD, padx=5, pady=5, highlightthickness=1, highlightbackground=self.BORDER_COL
+        )
+        nav_bar.pack(fill="x", pady=(0, 12))
+        for i in range(4):
+            nav_bar.columnconfigure(i, weight=1)
+
+        self._tab_btns: Dict[str, tk.Button] = {}
+        tabs_spec = [
+            ("dictation", "✍️ Ditado IA"),
+            ("prompt", "🧠 Modo Prompt"),
+            ("audios", "🎧 Áudios (Alt+A)"),
+            ("settings", "⚙️ Configurações"),
         ]
-        for idx, (mode_key, label_txt) in enumerate(power_options):
-            btn = tk.Button(
-                modes_row,
-                text=label_txt,
+        for idx, (tkey, tlabel) in enumerate(tabs_spec):
+            b = tk.Button(
+                nav_bar,
+                text=tlabel,
                 font=("Segoe UI Semibold", 9),
                 bd=0,
-                pady=8,
+                pady=7,
                 cursor="hand2",
-                command=lambda mk=mode_key: self._select_power_mode(mk),
+                command=lambda k=tkey: self._switch_tab(k),
             )
-            btn.grid(row=0, column=idx, sticky="ew", padx=(0 if idx == 0 else 4, 0 if idx == 2 else 4))
-            self._power_buttons[mode_key] = btn
+            b.grid(row=0, column=idx, sticky="ew", padx=2)
+            self._tab_btns[tkey] = b
 
-        self.lbl_power_desc = tk.Label(
-            card_power,
-            text="",
+        self.content_area = tk.Frame(main, bg=self.BG_MAIN)
+        self.content_area.pack(fill="both", expand=True)
+
+        self._build_tab_dictation()
+        self._build_tab_prompt()
+        self._build_tab_audios()
+        self._build_tab_settings()
+
+        initial_tab = "prompt" if self.config.get("cleanup_level") == "prompt_mode" else "dictation"
+        self._switch_tab(initial_tab)
+        self._tick_dashboard_visualizer()
+
+    def _switch_tab(self, tab_key: str) -> None:
+        self._active_tab = tab_key
+        for k, b in self._tab_btns.items():
+            if k == tab_key:
+                b.configure(bg=self.ACCENT, fg="#FFFFFF", activebackground=self.ACCENT_HOVER)
+            else:
+                b.configure(bg=self.BG_CARD, fg=self.TEXT_SECONDARY, activebackground=self.BG_INPUT)
+
+        if hasattr(self, "btn_top_gear"):
+            self.btn_top_gear.configure(
+                bg=self.ACCENT if tab_key == "settings" else self.BG_CARD,
+                fg="#FFFFFF" if tab_key == "settings" else self.CREAM,
+            )
+
+        for frame in (self.tab_dictation, self.tab_prompt, self.tab_audios, self.tab_settings):
+            frame.pack_forget()
+
+        if tab_key == "dictation":
+            if self.config.get("cleanup_level") == "prompt_mode":
+                self.config["cleanup_level"] = "smart_ai"
+                save_config(self.config)
+                self._sync_pill_preferences()
+            self._refresh_dictation_submode_buttons()
+            self.tab_dictation.pack(fill="both", expand=True)
+        elif tab_key == "prompt":
+            self._refresh_prompt_tab_state()
+            self.tab_prompt.pack(fill="both", expand=True)
+        elif tab_key == "audios":
+            self._refresh_audio_list()
+            self.tab_audios.pack(fill="both", expand=True)
+        elif tab_key == "settings":
+            self._refresh_router_status_label()
+            self.tab_settings.pack(fill="both", expand=True)
+
+    # ==================================================================
+    # ABA 1: DITADO IA (Fala -> Texto Fiel sem comer palavras)
+    # ==================================================================
+    def _build_tab_dictation(self) -> None:
+        self.tab_dictation = tk.Frame(self.content_area, bg=self.BG_MAIN)
+
+        card = tk.Frame(
+            self.tab_dictation, bg=self.BG_CARD, padx=18, pady=15, highlightthickness=1, highlightbackground=self.BORDER_COL
+        )
+        card.pack(fill="x", pady=(0, 10))
+
+        tk.Label(
+            card,
+            text="✍️ Ditado de Voz Fiel (Sem Comer Palavras)",
+            font=("Segoe UI Semibold", 11),
+            fg=self.CREAM,
+            bg=self.BG_CARD,
+        ).pack(anchor="w")
+
+        tk.Label(
+            card,
+            text="Segure ou dê 1 toque na tecla Control (Ctrl) e fale. Clique no modo de entrega desejado abaixo:",
             font=("Segoe UI", 8),
             fg=self.TEXT_SECONDARY,
             bg=self.BG_CARD,
-        )
-        self.lbl_power_desc.pack(anchor="w", pady=(8, 0))
-        self._refresh_power_mode_buttons()
+            wraplength=475,
+            justify="left",
+        ).pack(anchor="w", pady=(3, 10))
 
-        # ------------------------------------------------------------------
-        # 3. TECLA DE ATALHO
-        # ------------------------------------------------------------------
-        card_hk = tk.Frame(
-            main, bg=self.BG_CARD, padx=16, pady=14, highlightthickness=1, highlightbackground=self.BORDER_COL
-        )
-        card_hk.pack(fill="x", pady=(0, 12))
+        self._dict_sub_btns: Dict[str, tuple] = {}
+        sub_options = [
+            (
+                "smart_ai",
+                "⚡ Revisão Inteligente IA (Ativo — Recomendado)",
+                "Preserva 100% das suas palavras, pontua com precisão e limpa apenas hesitações ('ééé', 'hum').",
+            ),
+            (
+                "clean_fillers",
+                "✨ Limpeza Instantânea Local (0ms Offline)",
+                "Sem passar por LLM na nuvem: apenas pontua o final e remove palavras gaguejadas idênticas.",
+            ),
+            (
+                "raw",
+                "🎙️ Transcrição Literal Bruta",
+                "Entrega exatamente o texto cru captado pelo Whisper, sem nenhum ajuste.",
+            ),
+        ]
 
-        hk_top = tk.Frame(card_hk, bg=self.BG_CARD)
-        hk_top.pack(fill="x", pady=(0, 8))
+        for mkey, title_txt, desc_txt in sub_options:
+            row_f = tk.Frame(card, bg=self.BG_INPUT, padx=12, pady=8, highlightthickness=1, highlightbackground=self.BORDER_COL, cursor="hand2")
+            row_f.pack(fill="x", pady=(0, 6))
+            row_f.bind("<Button-1>", lambda e, mk=mkey: self._select_dictation_submode(mk))
+            btn = tk.Button(
+                row_f,
+                text=title_txt,
+                font=("Segoe UI Semibold", 9),
+                anchor="w",
+                bd=0,
+                cursor="hand2",
+                command=lambda mk=mkey: self._select_dictation_submode(mk),
+            )
+            btn.pack(fill="x")
+            lbl_d = tk.Label(row_f, text=desc_txt, font=("Segoe UI", 8), fg=self.TEXT_SECONDARY, bg=self.BG_INPUT, anchor="w", cursor="hand2")
+            lbl_d.pack(fill="x", pady=(2, 0))
+            lbl_d.bind("<Button-1>", lambda e, mk=mkey: self._select_dictation_submode(mk))
+            self._dict_sub_btns[mkey] = (row_f, btn, lbl_d)
+
+        last_card = tk.Frame(
+            self.tab_dictation, bg=self.BG_CARD, padx=16, pady=12, highlightthickness=1, highlightbackground=self.BORDER_COL
+        )
+        last_card.pack(fill="both", expand=True)
+
+        lhdr = tk.Frame(last_card, bg=self.BG_CARD)
+        lhdr.pack(fill="x", pady=(0, 6))
+
+        tk.Label(lhdr, text="ÚLTIMO TEXTO / CAMPO DE TESTE", font=("Segoe UI Semibold", 8), fg=self.TEXT_MUTED, bg=self.BG_CARD).pack(side="left")
+        tk.Button(
+            lhdr,
+            text="Copiar Texto",
+            font=("Segoe UI Semibold", 8),
+            bg=self.BG_INPUT,
+            fg=self.ACCENT,
+            bd=0,
+            padx=10,
+            pady=2,
+            cursor="hand2",
+            command=self._copy_preview_text,
+        ).pack(side="right")
+
+        self.txt_preview = tk.Text(
+            last_card,
+            height=4,
+            bg=self.BG_INPUT,
+            fg=self.CREAM,
+            insertbackground=self.ACCENT,
+            relief="flat",
+            font=("Segoe UI", 9),
+            padx=10,
+            pady=8,
+            wrap="word",
+        )
+        self.txt_preview.pack(fill="both", expand=True)
+        if self.history:
+            self.txt_preview.insert("1.0", self.history[0].get("final_text", ""))
+        else:
+            self.txt_preview.insert("1.0", "Clique aqui, aperte Control (Ctrl) e fale para testar...")
+
+    def _select_dictation_submode(self, mode_key: str) -> None:
+        self.config["cleanup_level"] = mode_key
+        save_config(self.config)
+        self._refresh_dictation_submode_buttons()
+        self._sync_pill_preferences()
+
+    def _refresh_dictation_submode_buttons(self) -> None:
+        cur = self.config.get("cleanup_level", "smart_ai")
+        if cur == "prompt_mode":
+            cur = "smart_ai"
+        for mk, (row_f, btn, lbl_d) in self._dict_sub_btns.items():
+            if mk == cur:
+                row_f.configure(highlightbackground=self.ACCENT, bg="#261C17")
+                btn.configure(bg="#261C17", fg=self.ACCENT, activebackground="#261C17", activeforeground=self.CREAM)
+                lbl_d.configure(bg="#261C17", fg=self.CREAM)
+            else:
+                row_f.configure(highlightbackground=self.BORDER_COL, bg=self.BG_INPUT)
+                btn.configure(bg=self.BG_INPUT, fg=self.CREAM, activebackground=self.BG_INPUT, activeforeground=self.ACCENT)
+                lbl_d.configure(bg=self.BG_INPUT, fg=self.TEXT_SECONDARY)
+
+    # ==================================================================
+    # ABA 2: MODO PROMPT (Converte Ideia Falada em Prompt Estruturado)
+    # ==================================================================
+    def _build_tab_prompt(self) -> None:
+        self.tab_prompt = tk.Frame(self.content_area, bg=self.BG_MAIN)
+
+        pcard = tk.Frame(
+            self.tab_prompt, bg=self.BG_CARD, padx=18, pady=16, highlightthickness=1, highlightbackground=self.BORDER_COL
+        )
+        pcard.pack(fill="both", expand=True)
 
         tk.Label(
-            hk_top,
-            text="TECLA DE ATALHO",
+            pcard,
+            text="🧠 Modo Prompt — Arquiteto de Prompts por Voz",
+            font=("Segoe UI Semibold", 12),
+            fg=self.ACCENT,
+            bg=self.BG_CARD,
+        ).pack(anchor="w")
+
+        tk.Label(
+            pcard,
+            text="Transforma qualquer ideia falada em um Prompt Estruturado completo (com Objetivo, Papel do Especialista, Requisitos e Formato) e cola direto onde seu cursor está.",
+            font=("Segoe UI", 9),
+            fg=self.CREAM,
+            bg=self.BG_CARD,
+            wraplength=475,
+            justify="left",
+        ).pack(anchor="w", pady=(6, 12))
+
+        voice_tip = tk.Frame(pcard, bg="#261C17", padx=14, pady=10, highlightthickness=1, highlightbackground=self.ACCENT)
+        voice_tip.pack(fill="x", pady=(0, 14))
+
+        tk.Label(
+            voice_tip,
+            text="🎙️ COMANDO DE VOZ AUTOMÁTICO (Sempre ativo!):",
+            font=("Segoe UI Semibold", 8),
+            fg=self.ACCENT,
+            bg="#261C17",
+        ).pack(anchor="w")
+
+        tk.Label(
+            voice_tip,
+            text='Comece qualquer fala dizendo: "Modo prompt, crie um aplicativo de..."\nO NexFlow detecta a frase "Modo prompt" e gera o prompt estruturado na hora!',
+            font=("Segoe UI", 8),
+            fg=self.CREAM,
+            bg="#261C17",
+            justify="left",
+        ).pack(anchor="w", pady=(3, 0))
+
+        self.btn_toggle_prompt_mode = tk.Button(
+            pcard,
+            text="",
+            font=("Segoe UI Semibold", 10),
+            bd=0,
+            pady=10,
+            cursor="hand2",
+            command=self._toggle_continuous_prompt_mode,
+        )
+        self.btn_toggle_prompt_mode.pack(fill="x", pady=(0, 14))
+
+        tk.Label(
+            pcard,
+            text="ESTILO DE ESTRUTURAÇÃO DO PROMPT:",
             font=("Segoe UI Semibold", 8),
             fg=self.TEXT_MUTED,
             bg=self.BG_CARD,
-        ).pack(side="left")
+        ).pack(anchor="w", pady=(0, 6))
+
+        self.prompt_style_map = {
+            "Prompt Mestre Geral (Objetivo + Papel + Requisitos + Formato)": "general",
+            "Engenharia de Código & UI/UX (Arquitetura + Regras Técnicas)": "code",
+            "Direção Criativa, Copywriting & Vídeo/Imagem IA": "creative",
+        }
+        inv_pstyle = {v: k for k, v in self.prompt_style_map.items()}
+        self.cmb_prompt_style = ttk.Combobox(
+            pcard, values=list(self.prompt_style_map.keys()), state="readonly", style="Nex.TCombobox"
+        )
+        self.cmb_prompt_style.set(
+            inv_pstyle.get(self.config.get("prompt_style", "general"), list(self.prompt_style_map.keys())[0])
+        )
+        self.cmb_prompt_style.pack(fill="x", ipady=3)
+        self.cmb_prompt_style.bind("<<ComboboxSelected>>", self._on_prompt_style_changed)
+
+    def _toggle_continuous_prompt_mode(self) -> None:
+        is_currently_prompt = self.config.get("cleanup_level") == "prompt_mode"
+        self.config["cleanup_level"] = "smart_ai" if is_currently_prompt else "prompt_mode"
+        save_config(self.config)
+        self._refresh_prompt_tab_state()
+        self._sync_pill_preferences()
+
+    def _refresh_prompt_tab_state(self) -> None:
+        is_pm = self.config.get("cleanup_level") == "prompt_mode"
+        if is_pm:
+            self.btn_toggle_prompt_mode.configure(
+                text="🔥 MODO PROMPT CONTÍNUO ATIVO (Clique p/ voltar ao Ditado Normal)",
+                bg=self.ACCENT,
+                fg="#FFFFFF",
+                activebackground=self.ACCENT_HOVER,
+            )
+        else:
+            self.btn_toggle_prompt_mode.configure(
+                text="🎯 Ativar Modo Prompt Contínuo (Para todas as falas)",
+                bg=self.BG_INPUT,
+                fg=self.CREAM,
+                activebackground=self.ACCENT,
+            )
+
+    def _on_prompt_style_changed(self, event=None) -> None:
+        self.config["prompt_style"] = self.prompt_style_map.get(self.cmb_prompt_style.get(), "general")
+        save_config(self.config)
+
+    # ==================================================================
+    # ABA 3: GRAVAÇÕES DE ÁUDIO (ALT + A)
+    # ==================================================================
+    def _build_tab_audios(self) -> None:
+        self.tab_audios = tk.Frame(self.content_area, bg=self.BG_MAIN)
+
+        acard = tk.Frame(
+            self.tab_audios, bg=self.BG_CARD, padx=18, pady=16, highlightthickness=1, highlightbackground=self.BORDER_COL
+        )
+        acard.pack(fill="both", expand=True)
 
         tk.Label(
-            hk_top,
-            text="Segure p/ falar ou dê 1 toque",
+            acard,
+            text="🎧 Gravador Studio 48 kHz (Alt + A)",
+            font=("Segoe UI Semibold", 11),
+            fg=self.CREAM,
+            bg=self.BG_CARD,
+        ).pack(anchor="w")
+
+        self.lbl_audio_folder_info = tk.Label(
+            acard,
+            text=f"Pasta atual: {self._audio_rec_folder}",
             font=("Segoe UI", 8),
             fg=self.TEXT_SECONDARY,
             bg=self.BG_CARD,
-        ).pack(side="right")
+            justify="left",
+        )
+        self.lbl_audio_folder_info.pack(anchor="w", pady=(4, 12))
+
+        arow = tk.Frame(acard, bg=self.BG_CARD)
+        arow.pack(fill="x", pady=(0, 12))
+
+        tk.Button(
+            arow,
+            text="📁 Abrir Pasta de Gravações",
+            font=("Segoe UI Semibold", 9),
+            bg=self.BG_INPUT,
+            fg=self.CREAM,
+            activebackground=self.BORDER_COL,
+            bd=0,
+            padx=12,
+            pady=8,
+            cursor="hand2",
+            command=self._open_audios_folder,
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        tk.Button(
+            arow,
+            text="📂 Mudar Pasta...",
+            font=("Segoe UI Semibold", 8),
+            bg=self.BG_INPUT,
+            fg=self.TEXT_SECONDARY,
+            activebackground=self.BORDER_COL,
+            bd=0,
+            padx=10,
+            pady=8,
+            cursor="hand2",
+            command=self._choose_audios_folder,
+        ).pack(side="left", padx=(0, 6))
+
+        self.btn_rec_audio_ui = tk.Button(
+            arow,
+            text="⏺ Gravar (Alt + A)",
+            font=("Segoe UI Semibold", 9),
+            bg=self.ACCENT,
+            fg="#FFFFFF",
+            activebackground=self.ACCENT_HOVER,
+            bd=0,
+            padx=14,
+            pady=8,
+            cursor="hand2",
+            command=self._on_toggle_audio_recording,
+        )
+        self.btn_rec_audio_ui.pack(side="right")
+
+        tk.Label(
+            acard,
+            text="ÚLTIMOS ÁUDIOS GRAVADOS (Duplo clique para abrir a pasta):",
+            font=("Segoe UI Semibold", 8),
+            fg=self.TEXT_MUTED,
+            bg=self.BG_CARD,
+        ).pack(anchor="w", pady=(0, 4))
+
+        self.lst_audios = tk.Listbox(
+            acard,
+            bg=self.BG_INPUT,
+            fg=self.CREAM,
+            selectbackground=self.ACCENT,
+            selectforeground="#FFFFFF",
+            relief="flat",
+            font=("Consolas", 8),
+            bd=0,
+            highlightthickness=0,
+        )
+        self.lst_audios.pack(fill="both", expand=True)
+        self.lst_audios.bind("<Double-Button-1>", lambda e: self._open_audios_folder())
+
+    def _refresh_audio_list(self) -> None:
+        if not hasattr(self, "lst_audios"):
+            return
+        self.lst_audios.delete(0, "end")
+        self.audio_history = load_audio_history()
+        if not self.audio_history:
+            self.lst_audios.insert("end", "  Nenhuma gravação ainda. Pressione Alt + A para gravar!")
+            return
+        for item in self.audio_history[:20]:
+            fn = item.get("filename", "")
+            dur = item.get("duration_s", 0)
+            ts = item.get("timestamp", "")
+            self.lst_audios.insert("end", f" 🎙️ {fn}  ({dur}s) — {ts}")
+
+    # ==================================================================
+    # ABA 4: ⚙️ CONFIGURAÇÕES COMPLETAS (Teclas, Pasta de Áudio, Modelos e APIs)
+    # ==================================================================
+    def _build_tab_settings(self) -> None:
+        self.tab_settings = tk.Frame(self.content_area, bg=self.BG_MAIN)
+
+        # 1. TECLA DE ATALHO & MICROFONE
+        card_hk = tk.Frame(
+            self.tab_settings, bg=self.BG_CARD, padx=14, pady=10, highlightthickness=1, highlightbackground=self.BORDER_COL
+        )
+        card_hk.pack(fill="x", pady=(0, 8))
+
+        tk.Label(card_hk, text="⌨️ TECLA DE ATALHO & MICROFONE", font=("Segoe UI Semibold", 8), fg=self.ACCENT, bg=self.BG_CARD).pack(anchor="w", pady=(0, 6))
 
         hk_row = tk.Frame(card_hk, bg=self.BG_CARD)
-        hk_row.pack(fill="x")
+        hk_row.pack(fill="x", pady=(0, 6))
 
+        tk.Label(hk_row, text="Atalho de Voz:", font=("Segoe UI", 8), fg=self.CREAM, bg=self.BG_CARD, width=14, anchor="w").pack(side="left")
         preset_labels = [p["label"] for p in HOTKEY_PRESETS]
-        self.cmb_hotkey = ttk.Combobox(
-            hk_row, values=preset_labels, state="readonly", style="Nex.TCombobox"
-        )
+        self.cmb_hotkey = ttk.Combobox(hk_row, values=preset_labels, state="readonly", style="Nex.TCombobox")
         current_codes = self.config.get("hotkey_codes", [0x11])
         matched_preset = next(
             (p["label"] for p in HOTKEY_PRESETS if p["codes"] == current_codes),
             self.config.get("hotkey_label", "Control (Ctrl)"),
         )
         self.cmb_hotkey.set(matched_preset)
-        self.cmb_hotkey.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=3)
+        self.cmb_hotkey.pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.cmb_hotkey.bind("<<ComboboxSelected>>", self._on_preset_hotkey_selected)
 
         self.btn_record_hk = tk.Button(
             hk_row,
-            text="Definir Outra",
-            font=("Segoe UI Semibold", 9),
+            text="⏺ Gravar Tecla",
+            font=("Segoe UI Semibold", 8),
             bg=self.BG_INPUT,
             fg=self.CREAM,
             activebackground=self.ACCENT,
-            activeforeground="#FFFFFF",
             bd=0,
-            padx=14,
-            pady=6,
+            padx=10,
+            pady=4,
             cursor="hand2",
             command=self._start_custom_hotkey_capture,
         )
         self.btn_record_hk.pack(side="right")
 
-        # ------------------------------------------------------------------
-        # 4. GRAVADOR STUDIO (ALT + A) & PASTA DE GRAVAÇÕES
-        # ------------------------------------------------------------------
-        card_audio = tk.Frame(
-            main, bg=self.BG_CARD, padx=16, pady=14, highlightthickness=1, highlightbackground=self.BORDER_COL
+        mic_row = tk.Frame(card_hk, bg=self.BG_CARD)
+        mic_row.pack(fill="x")
+        tk.Label(mic_row, text="Microfone:", font=("Segoe UI", 8), fg=self.CREAM, bg=self.BG_CARD, width=14, anchor="w").pack(side="left")
+        mic_names = [m["name"] for m in self.mics]
+        self.cmb_mic = ttk.Combobox(mic_row, values=mic_names, state="readonly", style="Nex.TCombobox")
+        cur_mic_id = self.config.get("mic_device_id", -1)
+        cur_mic_label = next((m["name"] for m in self.mics if m["id"] == cur_mic_id), mic_names[0] if mic_names else "Padrão")
+        self.cmb_mic.set(cur_mic_label)
+        self.cmb_mic.pack(side="left", fill="x", expand=True)
+        self.cmb_mic.bind("<<ComboboxSelected>>", self._on_mic_selected)
+
+        # 2. PASTA DE DESTINO DOS ÁUDIOS (ALT + A)
+        card_folder = tk.Frame(
+            self.tab_settings, bg=self.BG_CARD, padx=14, pady=10, highlightthickness=1, highlightbackground=self.BORDER_COL
         )
-        card_audio.pack(fill="x", pady=(0, 12))
+        card_folder.pack(fill="x", pady=(0, 8))
 
-        tk.Label(
-            card_audio,
-            text="GRAVAÇÕES DE ÁUDIO (ALT + A)",
-            font=("Segoe UI Semibold", 8),
-            fg=self.TEXT_MUTED,
-            bg=self.BG_CARD,
-        ).pack(anchor="w", pady=(0, 8))
+        tk.Label(card_folder, text="📂 LOCAL DE DESTINO DOS ÁUDIOS GRAVADOS (ALT + A)", font=("Segoe UI Semibold", 8), fg=self.ACCENT, bg=self.BG_CARD).pack(anchor="w", pady=(0, 6))
 
-        audio_row = tk.Frame(card_audio, bg=self.BG_CARD)
-        audio_row.pack(fill="x")
+        frow = tk.Frame(card_folder, bg=self.BG_CARD)
+        frow.pack(fill="x")
+
+        self.ent_audio_folder = tk.Entry(frow, bg=self.BG_INPUT, fg=self.CREAM, insertbackground=self.ACCENT, relief="flat", font=("Consolas", 8))
+        self.ent_audio_folder.insert(0, str(self._audio_rec_folder))
+        self.ent_audio_folder.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
 
         tk.Button(
-            audio_row,
-            text="📁 Abrir Pasta de Gravações",
-            font=("Segoe UI Semibold", 9),
-            bg=self.BG_INPUT,
-            fg=self.CREAM,
-            activebackground=self.BORDER_COL,
-            activeforeground=self.CREAM,
-            bd=0,
-            padx=14,
-            pady=7,
-            cursor="hand2",
-            command=self._open_audios_folder,
-        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
-
-        self.btn_rec_audio_ui = tk.Button(
-            audio_row,
-            text="⏺ Gravar (Alt + A)",
-            font=("Segoe UI Semibold", 9),
-            bg=self.ACCENT,
-            fg="#FFFFFF",
-            activebackground=self.ACCENT_HOVER,
-            activeforeground="#FFFFFF",
-            bd=0,
-            padx=14,
-            pady=7,
-            cursor="hand2",
-            command=self._on_toggle_audio_recording,
-        )
-        self.btn_rec_audio_ui.pack(side="right")
-
-        # ------------------------------------------------------------------
-        # 5. CHAVE DE API (Minimalista)
-        # ------------------------------------------------------------------
-        card_api = tk.Frame(
-            main, bg=self.BG_CARD, padx=16, pady=12, highlightthickness=1, highlightbackground=self.BORDER_COL
-        )
-        card_api.pack(fill="x")
-
-        api_hdr = tk.Frame(card_api, bg=self.BG_CARD)
-        api_hdr.pack(fill="x", pady=(0, 6))
-
-        tk.Label(
-            api_hdr,
-            text="CHAVE DE API (GROQ CLOUD)",
-            font=("Segoe UI Semibold", 8),
-            fg=self.TEXT_MUTED,
-            bg=self.BG_CARD,
-        ).pack(side="left")
-
-        lbl_get_key = tk.Label(
-            api_hdr,
-            text="Obter chave ↗",
-            font=("Segoe UI", 8),
-            fg=self.ACCENT,
-            bg=self.BG_CARD,
-            cursor="hand2",
-        )
-        lbl_get_key.pack(side="right")
-        lbl_get_key.bind("<Button-1>", lambda e: webbrowser.open("https://console.groq.com/keys"))
-
-        api_row = tk.Frame(card_api, bg=self.BG_CARD)
-        api_row.pack(fill="x")
-
-        self.ent_groq_key = tk.Entry(
-            api_row,
-            bg=self.BG_INPUT,
-            fg=self.CREAM,
-            insertbackground=self.ACCENT,
-            relief="flat",
-            font=("Consolas", 9),
-            show="•",
-        )
-        self.ent_groq_key.insert(0, self.config.get("groq_api_key", ""))
-        self.ent_groq_key.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
-
-        self.btn_save_key = tk.Button(
-            api_row,
-            text="Salvar",
+            frow,
+            text="📂 Escolher Pasta...",
             font=("Segoe UI Semibold", 8),
             bg=self.BG_INPUT,
             fg=self.CREAM,
             activebackground=self.ACCENT,
-            activeforeground="#FFFFFF",
             bd=0,
-            padx=12,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            command=self._choose_audios_folder,
+        ).pack(side="left", padx=(0, 4))
+
+        tk.Button(
+            frow,
+            text="📁 Abrir",
+            font=("Segoe UI Semibold", 8),
+            bg=self.BG_INPUT,
+            fg=self.ACCENT,
+            bd=0,
+            padx=8,
+            pady=4,
+            cursor="hand2",
+            command=self._open_audios_folder,
+        ).pack(side="right")
+
+        # 3. SELEÇÃO DE MODELOS & CHAVES DE API
+        card_api = tk.Frame(
+            self.tab_settings, bg=self.BG_CARD, padx=14, pady=10, highlightthickness=1, highlightbackground=self.BORDER_COL
+        )
+        card_api.pack(fill="both", expand=True)
+
+        tk.Label(
+            card_api,
+            text="🧠 MODELOS DE IA & CHAVES DE API (OpenRouter Free + DeepSeek + Gemini + ChatGPT)",
+            font=("Segoe UI Semibold", 8),
+            fg=self.ACCENT,
+            bg=self.BG_CARD,
+        ).pack(anchor="w", pady=(0, 6))
+
+        # Seletor de Estratégia / Modelo
+        m_row = tk.Frame(card_api, bg=self.BG_CARD)
+        m_row.pack(fill="x", pady=(0, 4))
+        tk.Label(m_row, text="Modo de IA:", font=("Segoe UI", 8), fg=self.CREAM, bg=self.BG_CARD, width=16, anchor="w").pack(side="left")
+
+        self.route_pref_map = {
+            "🔄 Intercalar Gratuitos (OpenRouter Free + Groq) -> Fallback Robustos": "auto_rotate",
+            "🆓 Apenas Modelos Gratuitos (OpenRouter :free + Groq Cloud)": "free_only",
+            "🧠 Priorizar DeepSeek V3 (deepseek-chat)": "deepseek_first",
+            "✨ Priorizar Google Gemini (gemini-2.5-flash)": "gemini_first",
+            "🤖 Priorizar OpenAI ChatGPT (gpt-4o-mini)": "openai_first",
+        }
+        inv_route = {v: k for k, v in self.route_pref_map.items()}
+        self.cmb_route_pref = ttk.Combobox(m_row, values=list(self.route_pref_map.keys()), state="readonly", style="Nex.TCombobox")
+        self.cmb_route_pref.set(inv_route.get(self.config.get("preferred_ai_route", "auto_rotate"), list(self.route_pref_map.keys())[0]))
+        self.cmb_route_pref.pack(side="left", fill="x", expand=True)
+
+        # Seletor de Modelo Gratuito OpenRouter
+        or_row = tk.Frame(card_api, bg=self.BG_CARD)
+        or_row.pack(fill="x", pady=(0, 6))
+        tk.Label(or_row, text="Modelo OpenRouter:", font=("Segoe UI", 8), fg=self.CREAM, bg=self.BG_CARD, width=16, anchor="w").pack(side="left")
+        or_choices = ["auto (Intercalar Todos os Gratuitos :free)"] + OPENROUTER_FREE_MODELS
+        self.cmb_or_model = ttk.Combobox(or_row, values=or_choices, state="readonly", style="Nex.TCombobox")
+        cur_orm = self.config.get("preferred_openrouter_model", "auto")
+        self.cmb_or_model.set(or_choices[0] if cur_orm == "auto" else cur_orm)
+        self.cmb_or_model.pack(side="left", fill="x", expand=True)
+
+        self._api_entries: Dict[str, tk.Entry] = {}
+        api_fields = [
+            ("openrouter_api_key", "OpenRouter API (:free)", "https://openrouter.ai/keys"),
+            ("groq_api_key", "Groq Cloud (Whisper Voz)", "https://console.groq.com/keys"),
+            ("deepseek_api_key", "DeepSeek API (V3)", "https://platform.deepseek.com/api_keys"),
+            ("gemini_api_key", "Google Gemini API", "https://aistudio.google.com/app/apikey"),
+            ("openai_api_key", "OpenAI (ChatGPT) API", "https://platform.openai.com/api-keys"),
+        ]
+
+        for cfg_key, label_txt, url_link in api_fields:
+            r = tk.Frame(card_api, bg=self.BG_CARD)
+            r.pack(fill="x", pady=1)
+            lbl = tk.Label(r, text=label_txt, font=("Segoe UI", 8), fg=self.TEXT_SECONDARY, bg=self.BG_CARD, width=22, anchor="w", cursor="hand2")
+            lbl.pack(side="left")
+            lbl.bind("<Button-1>", lambda e, u=url_link: webbrowser.open(u))
+            ent = tk.Entry(r, bg=self.BG_INPUT, fg=self.CREAM, insertbackground=self.ACCENT, relief="flat", font=("Consolas", 8), show="•")
+            ent.insert(0, self.config.get(cfg_key, ""))
+            ent.pack(side="left", fill="x", expand=True, ipady=2)
+            self._api_entries[cfg_key] = ent
+
+        self.lbl_router_active = tk.Label(
+            card_api, text="", font=("Segoe UI", 7), fg=self.TEXT_SECONDARY, bg=self.BG_CARD, anchor="w"
+        )
+        self.lbl_router_active.pack(fill="x", pady=(4, 4))
+
+        self.btn_save_apis = tk.Button(
+            card_api,
+            text="💾 Salvar Todas as Configurações",
+            font=("Segoe UI Semibold", 9),
+            bg=self.ACCENT,
+            fg="#FFFFFF",
+            activebackground=self.ACCENT_HOVER,
+            bd=0,
             pady=6,
             cursor="hand2",
-            command=self._save_api_key,
+            command=self._save_all_settings,
         )
-        self.btn_save_key.pack(side="right")
+        self.btn_save_apis.pack(fill="x")
 
-        self._tick_dashboard_visualizer()
+    def _on_mic_selected(self, event=None) -> None:
+        sel_name = self.cmb_mic.get()
+        for m in self.mics:
+            if m["name"] == sel_name:
+                self.config["mic_device_id"] = m["id"]
+                self.config["mic_device_name"] = m["name"]
+                save_config(self.config)
+                break
 
-    def _select_power_mode(self, mode_key: str) -> None:
-        self.config["cleanup_level"] = mode_key
+    def _choose_audios_folder(self) -> None:
+        chosen = filedialog.askdirectory(
+            parent=self.root,
+            initialdir=str(self._audio_rec_folder),
+            title="Escolher Pasta para Salvar Gravações de Áudio (Alt + A)",
+        )
+        if chosen:
+            p = Path(chosen)
+            try:
+                p.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+            self._audio_rec_folder = p
+            self.config["audio_recorder_folder"] = str(p)
+            save_config(self.config)
+            if hasattr(self, "ent_audio_folder"):
+                self.ent_audio_folder.delete(0, "end")
+                self.ent_audio_folder.insert(0, str(p))
+            if hasattr(self, "lbl_audio_folder_info"):
+                self.lbl_audio_folder_info.configure(text=f"Pasta atual: {self._audio_rec_folder}")
+
+    def _save_all_settings(self) -> None:
+        for cfg_key, ent in self._api_entries.items():
+            self.config[cfg_key] = ent.get().strip()
+
+        if hasattr(self, "ent_audio_folder"):
+            folder_str = self.ent_audio_folder.get().strip()
+            if folder_str:
+                p = Path(folder_str)
+                try:
+                    p.mkdir(parents=True, exist_ok=True)
+                    self._audio_rec_folder = p
+                    self.config["audio_recorder_folder"] = str(p)
+                    if hasattr(self, "lbl_audio_folder_info"):
+                        self.lbl_audio_folder_info.configure(text=f"Pasta atual: {self._audio_rec_folder}")
+                except Exception:
+                    pass
+
+        self.config["preferred_ai_route"] = self.route_pref_map.get(self.cmb_route_pref.get(), "auto_rotate")
+        sel_orm = self.cmb_or_model.get()
+        self.config["preferred_openrouter_model"] = "auto" if sel_orm.startswith("auto") else sel_orm
+
+        self._on_mic_selected()
         save_config(self.config)
-        self._refresh_power_mode_buttons()
+        self._refresh_router_status_label()
+        self.btn_save_apis.configure(text="✓ Configurações Salvas com Sucesso!")
+        self.root.after(1400, lambda: self.btn_save_apis.configure(text="💾 Salvar Todas as Configurações"))
 
-    def _refresh_power_mode_buttons(self) -> None:
-        cur = self.config.get("cleanup_level", "smart_ai")
-        descriptions = {
-            "smart_ai": "Remove vícios ('ééé', 'tipo'), corrige gramática e pontua automaticamente.",
-            "clean_fillers": "Limpeza instantânea de hesitações e palavras repetidas (0ms).",
-            "raw": "Transcreve exatamente palavra por palavra sem alterações.",
-        }
-        for mk, btn in self._power_buttons.items():
-            if mk == cur:
-                btn.configure(bg=self.ACCENT, fg="#FFFFFF", activebackground=self.ACCENT_HOVER)
-            else:
-                btn.configure(bg=self.BG_INPUT, fg=self.TEXT_SECONDARY, activebackground=self.BORDER_COL)
-        self.lbl_power_desc.configure(text=descriptions.get(cur, ""))
+    def _refresh_router_status_label(self) -> None:
+        if not hasattr(self, "lbl_router_active"):
+            return
+        active = []
+        if self.config.get("openrouter_api_key"):
+            active.append("OpenRouter Free")
+        if self.config.get("groq_api_key"):
+            active.append("Groq Free")
+        if self.config.get("deepseek_api_key"):
+            active.append("DeepSeek V3")
+        if self.config.get("gemini_api_key"):
+            active.append("Gemini 2.5")
+        if self.config.get("openai_api_key"):
+            active.append("ChatGPT")
+        summary = " → ".join(active) if active else "Apenas GPU Local Offline configurada"
+        self.lbl_router_active.configure(text=f"Fila ativa: {summary}")
 
-    def _save_api_key(self) -> None:
-        self.config["groq_api_key"] = self.ent_groq_key.get().strip()
-        save_config(self.config)
-        self.btn_save_key.configure(text="✓ Salvo", bg=self.ACCENT, fg="#FFFFFF")
-        self.root.after(1200, lambda: self.btn_save_key.configure(text="Salvar", bg=self.BG_INPUT, fg=self.CREAM))
+    def _copy_preview_text(self) -> None:
+        txt = self.txt_preview.get("1.0", "end").strip()
+        if txt:
+            set_clipboard_text(txt)
+            self.pill.set_state("done", "✓ Copiado", auto_revert_s=0.9)
 
     def _on_preset_hotkey_selected(self, event=None) -> None:
         sel_label = self.cmb_hotkey.get()
@@ -491,11 +954,7 @@ class NexFlowApp:
             self.config["hotkey_codes"] = list(matched["codes"])
             self.config["hotkey_label"] = matched["label"]
             save_config(self.config)
-            self.pill.update_preferences(
-                hotkey_label=matched["label"],
-                visibility_mode=self.config.get("pill_visibility", "always"),
-                tool_enabled=bool(self.config.get("tool_enabled", True)),
-            )
+            self._sync_pill_preferences()
 
     def _start_custom_hotkey_capture(self) -> None:
         self.btn_record_hk.configure(text="Aperte a tecla...", bg=self.ACCENT, fg="#FFFFFF")
@@ -504,17 +963,13 @@ class NexFlowApp:
         def _bg():
             codes, label = capture_custom_hotkey(timeout_s=5.0)
             def _done():
-                self.btn_record_hk.configure(text="Definir Outra", bg=self.BG_INPUT, fg=self.CREAM)
+                self.btn_record_hk.configure(text="⏺ Gravar Tecla", bg=self.BG_INPUT, fg=self.CREAM)
                 if codes and label:
                     self.config["hotkey_codes"] = codes
                     self.config["hotkey_label"] = label
                     self.cmb_hotkey.set(label)
                     save_config(self.config)
-                    self.pill.update_preferences(
-                        hotkey_label=label,
-                        visibility_mode=self.config.get("pill_visibility", "always"),
-                        tool_enabled=bool(self.config.get("tool_enabled", True)),
-                    )
+                    self._sync_pill_preferences()
             self.root.after(0, _done)
         threading.Thread(target=_bg, daemon=True).start()
 
@@ -523,27 +978,34 @@ class NexFlowApp:
             if self.root.winfo_viewable() and hasattr(self, "cv_live_wave"):
                 self.cv_live_wave.delete("all")
                 bars = self.recorder.waveform_bars
+                lvl = self.recorder.current_level
                 is_rec = self.recorder.is_recording
+                is_speaking = is_rec and lvl > 0.06
                 h = 18
                 cy = h // 2
                 for i in range(9):
-                    val = bars[i] if (is_rec and i < len(bars)) else 0.14
+                    val = bars[i] if (is_speaking and i < len(bars)) else 0.10
                     bh = max(3, int(val * 16))
                     bx = 8 + i * 7
-                    col = self.ACCENT if (is_rec and val > 0.18) else (self.CREAM if is_rec else self.BORDER_COL)
+                    col = self.ACCENT if is_speaking else (self.CREAM if is_rec else self.BORDER_COL)
                     self.cv_live_wave.create_line(
                         bx, cy - bh // 2, bx, cy + bh // 2, fill=col, width=3, capstyle="round"
                     )
                 if is_rec:
                     dur = self.recorder.get_duration()
-                    self.lbl_status_pill.configure(text=f"Ouvindo ({dur:.1f}s)", fg=self.ACCENT)
+                    mode_tag = "Prompt" if self.config.get("cleanup_level") == "prompt_mode" else "Ouvindo"
+                    self.lbl_status_pill.configure(text=f"● {mode_tag} ({dur:.1f}s)", fg=self.ACCENT)
                 elif self._is_processing:
-                    self.lbl_status_pill.configure(text="Transcrevendo...", fg=self.CREAM)
+                    self.lbl_status_pill.configure(text="● Processando IA...", fg=self.CREAM)
                 else:
-                    self.lbl_status_pill.configure(text="Pronto", fg=self.TEXT_SECONDARY)
+                    hk = self.config.get("hotkey_label", "Control (Ctrl)")
+                    if self.config.get("cleanup_level") == "prompt_mode":
+                        self.lbl_status_pill.configure(text=f"🎯 Modo Prompt ({hk})", fg=self.ACCENT)
+                    else:
+                        self.lbl_status_pill.configure(text=f"● Pronto ({hk})", fg=self.CREAM)
         except Exception:
             pass
-        delay = 25 if (self.recorder.is_recording or self._is_processing) else 150
+        delay = 25 if (self.recorder.is_recording or self._is_processing) else 140
         self.root.after(delay, self._tick_dashboard_visualizer)
 
     def _on_master_toggle(self, enabled: bool) -> None:
@@ -552,12 +1014,7 @@ class NexFlowApp:
         play_sound_cue("enable_tool" if enabled else "disable_tool", enabled=self.config.get("sound_feedback", True))
 
         def _ui():
-            hk_label = self.config.get("hotkey_label", "Control (Ctrl)")
-            self.pill.update_preferences(
-                hotkey_label=hk_label,
-                visibility_mode=self.config.get("pill_visibility", "always"),
-                tool_enabled=enabled,
-            )
+            self._sync_pill_preferences()
             if enabled:
                 self.pill.set_state("done", "✓ Ativado", auto_revert_s=1.0)
             else:
@@ -572,7 +1029,7 @@ class NexFlowApp:
     def _on_transcriber_status(self, msg: str) -> None:
         pass
 
-    # --- FLUXO DE GRAVAÇÃO E TRANSCRIÇÃO (DITADO) ---
+    # --- FLUXO DE GRAVAÇÃO E TRANSCRIÇÃO (DITADO & MODO PROMPT) ---
     def _on_hotkey_start(self, submode: str) -> None:
         if not is_activated():
             self.root.after(0, self.show_activation_dialog)
@@ -622,7 +1079,7 @@ class NexFlowApp:
         play_sound_cue("stop", enabled=self.config.get("sound_feedback", True))
         audio_f32, wav_bytes, duration_s = self.recorder.stop()
 
-        self.root.after(0, lambda: self.pill.set_state("processing", "Transcrevendo..."))
+        self.root.after(0, lambda: self.pill.set_state("processing", "Processando..."))
 
         def _worker():
             t0 = time.perf_counter()
@@ -650,7 +1107,14 @@ class NexFlowApp:
                 save_config(self.config)
 
                 self.history = add_history_entry(raw_text, final_text, duration_s, engine_used)
-                self.root.after(0, lambda: self.pill.set_state("done", f"✓ ({elapsed:.1f}s)", auto_revert_s=0.9))
+
+                def _upd_ui():
+                    self.pill.set_state("done", f"✓ ({elapsed:.1f}s)", auto_revert_s=0.9)
+                    if hasattr(self, "txt_preview"):
+                        self.txt_preview.delete("1.0", "end")
+                        self.txt_preview.insert("1.0", final_text)
+
+                self.root.after(0, _upd_ui)
             except Exception as e:
                 print(f"[App] Erro na transcrição: {e}")
                 self.root.after(0, lambda: self.pill.set_state("cancelled", "Erro", auto_revert_s=1.4))
@@ -719,6 +1183,7 @@ class NexFlowApp:
 
             play_sound_cue("done", enabled=self.config.get("sound_feedback", True))
             self.root.after(0, lambda: self.pill.set_state("done", "✓ Áudio Salvo!", auto_revert_s=1.8))
+            self.root.after(0, self._refresh_audio_list)
         except Exception as e:
             print(f"[Studio] Erro ao gravar: {e}")
             self.root.after(0, lambda: self.pill.set_state("cancelled", "Erro ao salvar", auto_revert_s=1.5))
