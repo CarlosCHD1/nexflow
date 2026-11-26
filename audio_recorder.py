@@ -465,11 +465,11 @@ class AudioRecorder:
                         cur_rms = leader_stream.last_rms
                         self._update_levels(leader_slice, cur_rms)
 
-                        if elapsed_total < 0.16 and not has_spoken and cur_rms < 0.0015:
-                            noise_floor = max(0.00016, min(0.0025, 0.75 * noise_floor + 0.25 * cur_rms))
+                        if elapsed_total < 0.16 and not has_spoken and cur_rms < 0.0012:
+                            noise_floor = max(0.00012, min(0.0012, 0.75 * noise_floor + 0.25 * cur_rms))
                             self._ambient_noise_rms = noise_floor
 
-                        voice_threshold = max(0.00048, noise_floor * 1.95)
+                        voice_threshold = max(0.0012, noise_floor * 3.2)
                         if cur_rms >= voice_threshold:
                             speech_frames += 1
                             last_voice_time = now
@@ -477,7 +477,7 @@ class AudioRecorder:
                             if speech_frames >= 2:
                                 has_spoken = True
                         else:
-                            if (now - last_voice_time) > 0.12:
+                            if (now - last_voice_time) > 0.10:
                                 self.is_voice_active = False
                             if (
                                 self.auto_stop_on_silence
@@ -511,59 +511,58 @@ class AudioRecorder:
                 return
             arr = arr - float(np.mean(arr))
 
-            # Gate visual calibrado: abaixo do gate = silêncio real (barras paradas em 0.05);
-            # acima do gate = fala detectada (barras se movem vigorosamente com cada sílaba!).
-            noise_gate = max(0.00036, min(0.0018, self._ambient_noise_rms * 1.6))
+            # Piso real medido do Fifine Microphone em silêncio: ~0.00006 a 0.00025.
+            # Fala real: ~0.0025 a 0.0450.
+            # Gate em 0.0011 garante ZERO movimento em silêncio e resposta imediata ao falar,
+            # com teto elástico (headroom 1.4x) para NUNCA saturar/travar as barras em 1.0!
+            noise_gate = max(0.0011, min(0.0025, self._ambient_noise_rms * 3.2))
             if rms > noise_gate:
-                self._rolling_peak_rms = max(rms, self._rolling_peak_rms * 0.93 + rms * 0.07)
-                self._rolling_peak_rms = max(0.0018, min(0.16, self._rolling_peak_rms))
-                denom = max(0.0008, (self._rolling_peak_rms - noise_gate) * 0.60)
-                rel_rms = min(1.0, max(0.0, (rms - noise_gate) / denom))
-                norm_level = min(1.0, max(0.32, pow(rel_rms, 0.45) * 1.18))
+                # Mantém o pico de referência 35% acima do RMS médio para as barras sempre oscilarem sem bater no teto
+                self._rolling_peak_rms = max(rms * 1.35, self._rolling_peak_rms * 0.96 + (rms * 1.35) * 0.04)
+                self._rolling_peak_rms = max(0.0080, min(0.22, self._rolling_peak_rms))
+                denom = max(0.0040, self._rolling_peak_rms - noise_gate)
+                rel_rms = min(0.96, max(0.0, (rms - noise_gate) / denom))
+                norm_level = min(0.96, max(0.24, pow(rel_rms, 0.58)))
             else:
-                self._rolling_peak_rms = max(0.0020, self._rolling_peak_rms * 0.985)
+                self._rolling_peak_rms = max(0.0080, self._rolling_peak_rms * 0.99)
                 norm_level = 0.0
 
             if norm_level > self.current_level:
-                self.current_level = 0.82 * norm_level + 0.18 * self.current_level
+                self.current_level = 0.80 * norm_level + 0.20 * self.current_level
             else:
-                self.current_level = 0.42 * norm_level + 0.58 * self.current_level
+                self.current_level = 0.45 * norm_level + 0.55 * self.current_level
 
             self.peak_level = max(self.current_level, self.peak_level * 0.88)
 
             if arr.size >= 64:
-                if norm_level <= 0.04:
-                    # Silêncio: todas as barras recolhem para 0.05 (indicando claramente que não há voz)
-                    self.waveform_bars = [0.35 * 0.05 + 0.65 * ob for ob in self.waveform_bars]
+                if norm_level <= 0.05:
+                    # Silêncio: barras recolhem imediatamente para 0.05 (100% paradas no centro)
+                    self.waveform_bars = [0.05] * 9
                     return
 
-                # Fala ativa: calcula energia temporal das 9 sub-janelas + espectro harmônico FFT
+                # Fala ativa: calcula variação real entre as 9 sub-fatias de tempo + espectro FFT
                 time_slices = np.array_split(np.abs(arr), 9)
                 slice_peaks = [float(np.mean(s)) if s.size > 0 else 0.0 for s in time_slices]
-                max_sp = max(slice_peaks) if slice_peaks else 0.0005
+                max_sp = max(slice_peaks) if slice_peaks else 0.001
 
                 windowed = arr * np.hanning(arr.size)
                 fft_mag = np.abs(np.fft.rfft(windowed))
                 max_bin = min(len(fft_mag), max(18, int(len(fft_mag) * 0.42)))
                 bands = np.array_split(fft_mag[1:max_bin], 9)
                 band_vals = [float(np.mean(b)) if b.size > 0 else 0.0 for b in bands]
-                max_bv = max(band_vals) if band_vals else 0.0005
+                max_bv = max(band_vals) if band_vals else 0.001
 
-                envelope_weights = [0.62, 0.80, 0.96, 1.12, 1.24, 1.12, 0.96, 0.80, 0.62]
+                envelope_weights = [0.60, 0.78, 0.92, 1.05, 1.15, 1.05, 0.92, 0.78, 0.60]
                 new_bars = []
                 for i in range(9):
-                    t_comp = (slice_peaks[i] / max(0.0001, max_sp)) if max_sp > 0 else 0.0
-                    f_comp = (band_vals[i] / max(0.0001, max_bv)) if max_bv > 0 else 0.0
-                    mix = (0.58 * t_comp + 0.42 * f_comp) * norm_level * envelope_weights[i]
-                    bar_h = min(1.0, max(0.22, pow(max(0.0, mix), 0.56)))
+                    t_comp = (slice_peaks[i] / max(0.0002, max_sp * 1.15)) if max_sp > 0 else 0.0
+                    f_comp = (band_vals[i] / max(0.0002, max_bv * 1.15)) if max_bv > 0 else 0.0
+                    mix = (0.60 * t_comp + 0.40 * f_comp) * norm_level * envelope_weights[i]
+                    bar_h = min(0.95, max(0.18, pow(max(0.0, mix), 0.65)))
                     new_bars.append(bar_h)
 
-                updated = []
-                for nb, ob in zip(new_bars, self.waveform_bars):
-                    if nb >= ob:
-                        updated.append(0.84 * nb + 0.16 * ob)
-                    else:
-                        updated.append(0.45 * nb + 0.55 * ob)
-                self.waveform_bars = updated
+                self.waveform_bars = [
+                    0.75 * nb + 0.25 * ob for nb, ob in zip(new_bars, self.waveform_bars)
+                ]
         except Exception:
             pass
