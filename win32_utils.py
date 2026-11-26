@@ -944,8 +944,8 @@ class GlobalHotkeyListener:
 
                 elif self.is_recording_active:
                     if is_single_ctrl and active_submode == "toggle_latched":
-                        # Estava travado no modo mãos-livres e deu 1 toque limpo no Control -> finaliza e transcreve!
-                        if not self._combo_contaminated and held_duration < 0.65:
+                        # Estava travado no modo mãos-livres e apertou Control novamente -> finaliza e transcreve SEMPRE!
+                        if not self._combo_contaminated:
                             self.is_recording_active = False
                             self.on_stop_recording()
                     elif mode == "hold":

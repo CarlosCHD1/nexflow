@@ -1032,9 +1032,13 @@ class NexFlowApp:
     # --- FLUXO DE GRAVAÇÃO E TRANSCRIÇÃO (DITADO & MODO PROMPT) ---
     def _on_hotkey_start(self, submode: str) -> None:
         if not is_activated():
+            self.hotkey_listener.notify_recording_stopped_externally()
             self.root.after(0, self.show_activation_dialog)
             return
         if self._is_processing:
+            # Se o usuário apertar Control enquanto a transcrição anterior ainda está finalizando,
+            # reseta a flag para permitir o novo uso imediatamente sem travar o estado!
+            self.hotkey_listener.notify_recording_stopped_externally()
             return
         self._target_hwnd = get_foreground_window()
         mic_id = self.config.get("mic_device_id", -1)
@@ -1073,8 +1077,10 @@ class NexFlowApp:
 
     def _on_hotkey_stop(self) -> None:
         if not self.recorder.is_recording or self._is_processing:
+            self.hotkey_listener.notify_recording_stopped_externally()
             return
 
+        self.hotkey_listener.notify_recording_stopped_externally()
         self._is_processing = True
         play_sound_cue("stop", enabled=self.config.get("sound_feedback", True))
         audio_f32, wav_bytes, duration_s = self.recorder.stop()

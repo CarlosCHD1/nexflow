@@ -512,19 +512,17 @@ class AudioRecorder:
             arr = arr - float(np.mean(arr))
 
             # Piso real medido do Fifine Microphone em silêncio: ~0.00006 a 0.00025.
-            # Fala real: ~0.0025 a 0.0450.
-            # Gate em 0.0011 garante ZERO movimento em silêncio e resposta imediata ao falar,
-            # com teto elástico (headroom 1.4x) para NUNCA saturar/travar as barras em 1.0!
-            noise_gate = max(0.0011, min(0.0025, self._ambient_noise_rms * 3.2))
+            # Fala real: ~0.0008 a 0.0450.
+            # Gate em 0.00055 garante ZERO movimento em silêncio e resposta imediata a qualquer tom de voz!
+            noise_gate = max(0.00055, min(0.0018, self._ambient_noise_rms * 2.4))
             if rms > noise_gate:
-                # Mantém o pico de referência 35% acima do RMS médio para as barras sempre oscilarem sem bater no teto
-                self._rolling_peak_rms = max(rms * 1.35, self._rolling_peak_rms * 0.96 + (rms * 1.35) * 0.04)
-                self._rolling_peak_rms = max(0.0080, min(0.22, self._rolling_peak_rms))
-                denom = max(0.0040, self._rolling_peak_rms - noise_gate)
+                self._rolling_peak_rms = max(rms * 1.30, self._rolling_peak_rms * 0.95 + (rms * 1.30) * 0.05)
+                self._rolling_peak_rms = max(0.0040, min(0.20, self._rolling_peak_rms))
+                denom = max(0.0020, self._rolling_peak_rms - noise_gate)
                 rel_rms = min(0.96, max(0.0, (rms - noise_gate) / denom))
-                norm_level = min(0.96, max(0.24, pow(rel_rms, 0.58)))
+                norm_level = min(0.96, max(0.28, pow(rel_rms, 0.52)))
             else:
-                self._rolling_peak_rms = max(0.0080, self._rolling_peak_rms * 0.99)
+                self._rolling_peak_rms = max(0.0040, self._rolling_peak_rms * 0.985)
                 norm_level = 0.0
 
             if norm_level > self.current_level:

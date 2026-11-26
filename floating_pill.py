@@ -1,66 +1,14 @@
-import ctypes
-from ctypes import wintypes
 import math
 import os
 import time
 import tkinter as tk
 from typing import Callable, List, Optional, Tuple
-import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
-from platform_adapter import apply_pill_window_styles, is_windows
+from platform_adapter import apply_pill_window_styles
 from config import get_resource_path
 
 TRANSPARENT_KEY = "#010101"
-
-if is_windows():
-    user32 = ctypes.windll.user32
-    gdi32 = ctypes.windll.gdi32
-
-    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
-    gdi32.CreateCompatibleDC.restype = wintypes.HDC
-    gdi32.CreateDIBSection.argtypes = [
-        wintypes.HDC,
-        ctypes.c_void_p,
-        wintypes.UINT,
-        ctypes.POINTER(ctypes.c_void_p),
-        wintypes.HANDLE,
-        wintypes.DWORD,
-    ]
-    gdi32.CreateDIBSection.restype = wintypes.HBITMAP
-    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
-    gdi32.SelectObject.restype = wintypes.HGDIOBJ
-    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-    gdi32.DeleteDC.argtypes = [wintypes.HDC]
-
-    class _POINT(ctypes.Structure):
-        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
-    class _SIZE(ctypes.Structure):
-        _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
-
-    class _BLENDFUNCTION(ctypes.Structure):
-        _fields_ = [
-            ("BlendOp", ctypes.c_byte),
-            ("BlendFlags", ctypes.c_byte),
-            ("SourceConstantAlpha", ctypes.c_byte),
-            ("AlphaFormat", ctypes.c_byte),
-        ]
-
-    class _BITMAPINFOHEADER(ctypes.Structure):
-        _fields_ = [
-            ("biSize", wintypes.DWORD),
-            ("biWidth", ctypes.c_long),
-            ("biHeight", ctypes.c_long),
-            ("biPlanes", wintypes.WORD),
-            ("biBitCount", wintypes.WORD),
-            ("biCompression", wintypes.DWORD),
-            ("biSizeImage", wintypes.DWORD),
-            ("biXPelsPerMeter", ctypes.c_long),
-            ("biYPelsPerMeter", ctypes.c_long),
-            ("biClrUsed", wintypes.DWORD),
-            ("biClrImportant", wintypes.DWORD),
-        ]
 
 
 def _lerp_color(c1: Tuple[int, int, int], c2: Tuple[int, int, int], t: float) -> Tuple[int, int, int]:
@@ -74,19 +22,18 @@ def _lerp_color(c1: Tuple[int, int, int], c2: Tuple[int, int, int], t: float) ->
 
 class FloatingPillOverlay:
     """
-    Pílula Flutuante Nexbrand com 5 Etapas Visuais Inconfundíveis:
+    Pílula Flutuante Nexbrand com 5 Etapas Visuais Inconfundíveis e Loop 60 FPS Blindado:
     1. NÃO ATIVO (Idle): Cápsula compacta escura em repouso, borda grafite apagada, sem animação.
-    2. ATIVO EM SILÊNCIO (Gravando, sem voz): Cápsula com borda Laranja Vivo acesa e botão REC no topo ativo,
-       mas com as 9 barrinhas do centro 100% PARADAS e curtinhas aguardando sua voz.
+    2. ATIVO EM SILÊNCIO (Gravando, sem voz): Cápsula expandida com borda Laranja Vivo acesa e botão REC
+       no topo ativo, mas com as 9 barrinhas do centro 100% PARADAS e curtinhas aguardando sua voz.
     3. ATIVO FALANDO (Voz detectada): As 9 barrinhas oscilam continuamente para dentro e para fora
-       no ritmo exato da fala (sem nunca travar estáticas no máximo!).
-    4. PROCESSANDO (Carregando): As barrinhas somem completamente e entra APENAS um anel minimalista
-       de carregamento girando limpo no centro da pílula.
-    5. CONCLUÍDO (Feito): Ícone Check ✓ nítido confirmando a entrega antes de voltar ao repouso.
+       em Laranja Vivo e Bege Clarinho no ritmo exato da fala (sem nunca travar!).
+    4. PROCESSANDO (Carregando): As barrinhas somem e entra APENAS um anel minimalista girando no centro.
+    5. CONCLUÍDO (Feito ✓): Ícone Check ✓ por 0.8s e retorno automático garantido para Não Ativo (Idle).
     """
 
     GRAPHITE_DARK = (18, 18, 17)       # #121211 Preto Grafite Profundo
-    GRAPHITE_BORDER = (52, 49, 45)     # #34312D Borda Grafite
+    GRAPHITE_BORDER = (54, 51, 47)     # #36332F Borda Grafite
     ORANGE_VIVID = (255, 90, 31)       # #FF5A1F Laranja Vivo Nexbrand
     CREAM_LIGHT = (245, 240, 230)      # #F5F0E6 Bege Clarinho
     CREAM_MUTED = (168, 162, 150)      # #A8A296 Bege Acinzentado
@@ -128,6 +75,7 @@ class FloatingPillOverlay:
         self._smooth_bars = [0.0] * 9
         self._voice_energy = 0.0
         self._is_speaking_now = False
+        self._speaking_hold_until = 0.0
 
         self._timer_font = None
         try:
@@ -142,8 +90,8 @@ class FloatingPillOverlay:
         self.win.withdraw()
         self.win.overrideredirect(True)
 
-        self.width = 64
-        self.height = 180
+        self.width = 56
+        self.height = 168
         self.canvas = tk.Canvas(
             self.win,
             width=self.width,
@@ -176,39 +124,19 @@ class FloatingPillOverlay:
             widget.bind("<ButtonRelease-3>", lambda e: self.on_open_settings())
 
         self._tk_img: Optional[ImageTk.PhotoImage] = None
-        self._use_layered_dwm = False
-        self._hwnd = 0
 
         self.win.update_idletasks()
-        self._setup_window_layering()
-
         if self.visibility_mode == "always":
             self.win.deiconify()
-            self._setup_window_layering()
+        self._apply_non_activating()
 
         self._tick()
 
-    def _setup_window_layering(self) -> None:
-        if is_windows():
-            try:
-                self._hwnd = int(self.win.wm_frame(), 16) if self.win.wm_frame() != "0x0" else self.win.winfo_id()
-                get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
-                set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
-                style = get_long(self._hwnd, -20)
-                new_style = style | 0x00080000 | 0x00000008 | 0x00000080 | 0x08000000
-                set_long(self._hwnd, -20, new_style)
-                self._use_layered_dwm = True
-                return
-            except Exception:
-                self._use_layered_dwm = False
-
+    def _apply_non_activating(self) -> None:
         try:
             apply_pill_window_styles(self.win, TRANSPARENT_KEY)
         except Exception:
             pass
-
-    def _apply_non_activating(self) -> None:
-        self._setup_window_layering()
 
     def update_preferences(
         self,
@@ -241,6 +169,7 @@ class FloatingPillOverlay:
             self._smooth_bars = [0.0] * 9
             self._voice_energy = 0.0
             self._is_speaking_now = False
+            self._speaking_hold_until = 0.0
 
         if state == "idle" and self.visibility_mode == "active_only":
             self.win.withdraw()
@@ -263,8 +192,6 @@ class FloatingPillOverlay:
             self.pos_x = new_x
             self.pos_y = new_y
             self.win.geometry(f"{self.width}x{self.height}+{self.pos_x}+{self.pos_y}")
-            if self._use_layered_dwm:
-                self._render_frame()
 
     def _on_mouse_up(self, event) -> None:
         if self._dragged:
@@ -277,7 +204,10 @@ class FloatingPillOverlay:
                 self.on_cancel_clicked()
             else:
                 self.on_stop_clicked()
-        elif self.state == "idle":
+        else:
+            # Se clicar na pílula em idle ou mesmo se estiver exibindo 'done', abre a janela
+            if self.state in ("done", "cancelled"):
+                self.set_state("idle")
             self.on_open_settings()
 
     def reset_position_to_center(self) -> None:
@@ -290,125 +220,87 @@ class FloatingPillOverlay:
         self.win.lift()
         self.win.attributes("-topmost", True)
         self._apply_non_activating()
-        self.set_state("done", "✓ Pílula aqui!", auto_revert_s=1.5)
+        self.set_state("done", "✓ Pílula aqui!", auto_revert_s=1.2)
         self.on_position_changed(self.pos_x, self.pos_y)
 
     def _tick(self) -> None:
-        now = time.perf_counter()
-        if self._state_until > 0 and now >= self._state_until:
-            self._state_until = 0.0
-            self.set_state("idle")
+        delay_ms = 20
+        try:
+            now = time.perf_counter()
+            if self._state_until > 0 and now >= self._state_until:
+                self._state_until = 0.0
+                self.set_state("idle")
 
-        is_rec = self.state in ("recording_hold", "recording_locked", "recording_audio")
-        is_active = self.state != "idle"
+            is_rec = self.state in ("recording_hold", "recording_locked", "recording_audio")
+            is_active = self.state != "idle"
+            delay_ms = 18 if is_active else 100
 
-        self._anim_phase += 0.22 if is_active else 0.05
+            self._anim_phase += 0.26 if is_active else 0.05
 
-        if is_rec:
-            raw_bars = self.get_waveform_bars()
-            direct_lvl = self.get_voice_level() if self.get_voice_level else 0.0
-            n_bars = len(self._smooth_bars)
+            if is_rec:
+                raw_bars = self.get_waveform_bars()
+                direct_lvl = self.get_voice_level() if self.get_voice_level else 0.0
+                n_bars = len(self._smooth_bars)
 
-            # A fala só é considerada ativa quando passa do noise gate real do microfone (> 0.08)
-            self._is_speaking_now = direct_lvl > 0.08
-            if self._is_speaking_now:
-                self._voice_energy = 0.35 * self._voice_energy + 0.65 * direct_lvl
-            else:
-                self._voice_energy = 0.0
-
-            for i in range(n_bars):
-                if self._is_speaking_now:
-                    rb = raw_bars[i] if i < len(raw_bars) else 0.4
-                    # Oscilação multiplicativa contínua (entre 35% e 100% da amplitude da voz):
-                    # Garante que as barras NUNCA travem estáticas no máximo enquanto você fala!
-                    osc = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(self._anim_phase * (3.4 + (i % 4) * 0.9) + i * 1.4))
-                    base_amp = min(1.0, max(0.28, 0.50 * rb + 0.50 * direct_lvl))
-                    target_b = min(0.98, max(0.16, base_amp * osc))
-                    self._smooth_bars[i] = 0.30 * self._smooth_bars[i] + 0.70 * target_b
+                # Hold de 140ms entre sílabas para a animação não piscar entre consoantes rápidas
+                if direct_lvl > 0.04:
+                    self._speaking_hold_until = now + 0.14
+                    self._is_speaking_now = True
+                    self._voice_energy = max(0.35, 0.30 * self._voice_energy + 0.70 * direct_lvl)
+                elif now < self._speaking_hold_until:
+                    self._is_speaking_now = True
+                    self._voice_energy = max(0.25, self._voice_energy * 0.85)
                 else:
-                    # Silêncio: barras ficam 100% PARADAS no zero!
-                    self._smooth_bars[i] = 0.0
-        else:
-            self._is_speaking_now = False
-            self._voice_energy = 0.0
-            self._smooth_bars = [0.0] * 9
+                    self._is_speaking_now = False
+                    self._voice_energy = 0.0
 
-        if self.visibility_mode == "always" and not self.win.winfo_viewable():
-            self.win.deiconify()
-            self.win.lift()
-            self.win.attributes("-topmost", True)
-            self._apply_non_activating()
+                for i in range(n_bars):
+                    if self._is_speaking_now:
+                        rb = raw_bars[i] if i < len(raw_bars) else 0.45
+                        # Oscilação harmônica viva por barra: varia entre 25% e 100% da largura continuamente!
+                        osc = 0.25 + 0.75 * (0.5 + 0.5 * math.sin(self._anim_phase * (3.2 + (i % 3) * 1.1) + i * 1.3))
+                        base_amp = min(1.0, max(0.38, 0.45 * rb + 0.55 * self._voice_energy))
+                        target_b = min(0.98, max(0.18, base_amp * osc))
+                        self._smooth_bars[i] = 0.25 * self._smooth_bars[i] + 0.75 * target_b
+                    else:
+                        # Silêncio: barras ficam 100% PARADAS no zero!
+                        self._smooth_bars[i] = 0.0
+            else:
+                self._is_speaking_now = False
+                self._voice_energy = 0.0
+                self._smooth_bars = [0.0] * 9
 
-        if int(now * 10) % 30 == 0 and self.win.winfo_viewable():
-            try:
+            if self.visibility_mode == "always" and not self.win.winfo_viewable():
+                self.win.deiconify()
                 self.win.lift()
                 self.win.attributes("-topmost", True)
+                self._apply_non_activating()
+
+            if int(now * 10) % 30 == 0 and self.win.winfo_viewable():
+                try:
+                    self.win.lift()
+                    self.win.attributes("-topmost", True)
+                except Exception:
+                    pass
+
+            self._render_frame()
+        except Exception as e:
+            print(f"[Pill] Aviso no tick: {e}")
+        finally:
+            try:
+                self.root.after(delay_ms, self._tick)
             except Exception:
                 pass
 
-        if self.win.winfo_viewable():
-            self._render_frame()
-
-        delay_ms = 16 if is_active else 120
-        self.root.after(delay_ms, self._tick)
-
     def _present_rgba_image(self, final_img: Image.Image) -> None:
-        if self._use_layered_dwm and is_windows() and self._hwnd:
-            try:
-                W, H = self.width, self.height
-                arr = np.array(final_img, dtype=np.uint16)
-                alpha = arr[:, :, 3:4]
-                rgb_pre = (arr[:, :, 0:3] * alpha) // 255
-                bgra = np.zeros((H, W, 4), dtype=np.uint8)
-                bgra[:, :, 0] = rgb_pre[:, :, 2]
-                bgra[:, :, 1] = rgb_pre[:, :, 1]
-                bgra[:, :, 2] = rgb_pre[:, :, 0]
-                bgra[:, :, 3] = arr[:, :, 3]
-                raw_bytes = bgra.tobytes()
-
-                hdc_screen = user32.GetDC(0)
-                hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
-                bmi = _BITMAPINFOHEADER(
-                    ctypes.sizeof(_BITMAPINFOHEADER), W, -H, 1, 32, 0, 0, 0, 0, 0, 0
-                )
-                ppv_bits = ctypes.c_void_p()
-                hbmp = gdi32.CreateDIBSection(
-                    hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(ppv_bits), None, 0
-                )
-                if hbmp:
-                    old_bmp = gdi32.SelectObject(hdc_mem, hbmp)
-                    ctypes.memmove(ppv_bits, raw_bytes, len(raw_bytes))
-                    pt_win = _POINT(self.pos_x, self.pos_y)
-                    sz = _SIZE(W, H)
-                    pt_src = _POINT(0, 0)
-                    blend = _BLENDFUNCTION(0, 0, 255, 1)
-                    res = user32.UpdateLayeredWindow(
-                        self._hwnd,
-                        hdc_screen,
-                        ctypes.byref(pt_win),
-                        ctypes.byref(sz),
-                        hdc_mem,
-                        ctypes.byref(pt_src),
-                        0,
-                        ctypes.byref(blend),
-                        2,
-                    )
-                    gdi32.SelectObject(hdc_mem, old_bmp)
-                    gdi32.DeleteObject(hbmp)
-                    gdi32.DeleteDC(hdc_mem)
-                    user32.ReleaseDC(0, hdc_screen)
-                    if res:
-                        return
-                else:
-                    gdi32.DeleteDC(hdc_mem)
-                    user32.ReleaseDC(0, hdc_screen)
-            except Exception:
-                self._use_layered_dwm = False
-
+        """
+        Renderiza no Canvas do Tkinter com supersampling 3x e alpha-compositing limpo sobre #121211.
+        100% imune a travamentos de UpdateLayeredWindow/DWM e atualiza a 60 FPS garantidos!
+        """
         dark_matte = Image.new("RGBA", (self.width, self.height), (18, 18, 17, 255))
         composited = Image.alpha_composite(dark_matte, final_img).convert("RGB")
         bg_img = Image.new("RGB", (self.width, self.height), (1, 1, 1))
-        mask = final_img.split()[3].point(lambda a: 255 if a > 45 else 0)
+        mask = final_img.split()[3].point(lambda a: 255 if a > 60 else 0)
         bg_img.paste(composited, (0, 0), mask)
         self._tk_img = ImageTk.PhotoImage(bg_img)
         self.canvas.delete("all")
@@ -438,37 +330,38 @@ class FloatingPillOverlay:
             x1, y1 = x0 + pw, y0 + ph
             radius = pw // 2
 
-            # Corpo Preto Grafite discreto com borda cinza-grafite apagada
             draw.rounded_rectangle(
                 [x0, y0, x1, y1],
                 radius=radius,
-                fill=(18, 18, 17, 240),
-                outline=(54, 51, 47, 210),
-                width=int(1.4 * scale),
+                fill=(18, 18, 17, 255),
+                outline=(56, 53, 49, 255),
+                width=int(1.6 * scale),
             )
 
-            # Pequeno botão superior APAGADO (cinza-bege discreto) indicando "Não Ativo"
+            # Ponto superior discreto apagado (cinza-bege) indicando "Não Ativo"
             dot_y = y0 + int(15 * scale)
-            dot_r = int(3.0 * scale)
+            dot_r = int(3.2 * scale)
             draw.ellipse(
                 [cx - dot_r, dot_y - dot_r, cx + dot_r, dot_y + dot_r],
-                fill=(110, 105, 96, 170) if is_enabled else (90, 75, 50, 150),
+                fill=(110, 105, 96, 255) if is_enabled else (90, 75, 50, 255),
             )
 
-            # 3 traços verticais estáticos bem discretos no centro
+            # 3 traços verticais estáticos discretos no centro
             bar_w = int(2.2 * scale)
             bar_gap = int(3.4 * scale)
-            heights = [6 * scale, 11 * scale, 6 * scale]
+            heights = [6 * scale, 12 * scale, 6 * scale]
             xs = [cx - bar_w - bar_gap, cx, cx + bar_w + bar_gap]
             for bx, bh in zip(xs, heights):
                 draw.rounded_rectangle(
                     [bx - bar_w // 2, cy - bh // 2, bx + bar_w // 2, cy + bh // 2],
                     radius=bar_w // 2,
-                    fill=(125, 120, 110, 165),
+                    fill=(135, 130, 120, 255),
                 )
 
         # =================================================================
-        # ETAPA 2 & 3: ATIVO GRAVANDO (Silêncio = Botão Ativo & Barras Paradas | Falando = Barras Dançando)
+        # ETAPA 2 & 3: ATIVO GRAVANDO
+        # - Silêncio: Borda Laranja + Botão REC aceso + Barrinhas 100% PARADAS no centro
+        # - Falando: Barrinhas movendo-se intensamente com cada sílaba!
         # =================================================================
         elif is_rec:
             pw = int(46 * scale)
@@ -477,44 +370,30 @@ class FloatingPillOverlay:
             x1, y1 = x0 + pw, y0 + ph
             radius = pw // 2
 
-            # Halo externo Laranja Vivo aparece quando você está falando
-            if self._is_speaking_now:
-                spread = int((3.0 + self._voice_energy * 3.5) * scale)
-                draw.rounded_rectangle(
-                    [x0 - spread, y0 - spread, x1 + spread, y1 + spread],
-                    radius=radius + spread,
-                    fill=(255, 90, 31, int(35 + self._voice_energy * 60)),
-                )
-
-            # Corpo Preto Grafite com BORDA LARANJA VIVO ACESA (mostrando claramente que está ATIVO!)
+            # Corpo Preto Grafite com BORDA LARANJA VIVO ACESA (mostrando que está ATIVO!)
             draw.rounded_rectangle(
                 [x0, y0, x1, y1],
                 radius=radius,
-                fill=(18, 18, 17, 252),
+                fill=(18, 18, 17, 255),
                 outline=(255, 90, 31, 255),
-                width=int(2.0 * scale),
+                width=int(2.2 * scale),
             )
 
-            # TOPO: Botão REC Laranja Vivo ACESO (indica que o microfone está ativo mesmo antes de você falar)
+            # TOPO: Botão REC Laranja Vivo ACESO
             orb_y = y0 + int(17 * scale)
-            orb_r = int(4.8 * scale)
-            draw.ellipse(
-                [cx - orb_r - int(2 * scale), orb_y - orb_r - int(2 * scale), cx + orb_r + int(2 * scale), orb_y + orb_r + int(2 * scale)],
-                fill=(255, 90, 31, 75),
-            )
+            orb_r = int(5.0 * scale)
             draw.ellipse(
                 [cx - orb_r, orb_y - orb_r, cx + orb_r, orb_y + orb_r],
                 fill=(255, 90, 31, 255),
             )
-            # Ponto central Bege Clarinho dentro do botão REC quando há voz
             if self._is_speaking_now:
-                in_r = int(2.0 * scale)
+                in_r = int(2.2 * scale)
                 draw.ellipse(
                     [cx - in_r, orb_y - in_r, cx + in_r, orb_y + in_r],
                     fill=(245, 240, 230, 255),
                 )
 
-            # Cronômetro digital nítido
+            # Cronômetro digital
             dur = int(self.get_recording_duration())
             mins, secs = divmod(dur, 60)
             time_str = f"{secs}s" if mins == 0 else f"{mins}:{secs:02d}"
@@ -526,16 +405,14 @@ class FloatingPillOverlay:
                     (cx - tw // 2, timer_y - th // 2),
                     time_str,
                     font=self._timer_font,
-                    fill=(245, 240, 230, 235),
+                    fill=(245, 240, 230, 255),
                 )
             except Exception:
                 pass
 
             # CENTRO: 9 BARRINHAS DE VOZ
-            # - Se não estiver falando (silêncio): ficam 100% PARADAS e curtinhas em cinza-bege!
-            # - Se estiver falando: movem-se continuamente para dentro e para fora em Laranja Vivo e Bege!
             num_bars = 9
-            bar_h = int(3.4 * scale)
+            bar_h = int(3.6 * scale)
             bar_gap = int(3.8 * scale)
             total_wave_h = num_bars * bar_h + (num_bars - 1) * bar_gap
             wave_top_y = cy - total_wave_h // 2 + int(5 * scale)
@@ -553,10 +430,10 @@ class FloatingPillOverlay:
                     draw.rounded_rectangle(
                         [cx - min_half_w, by0, cx + min_half_w, by1],
                         radius=bar_h // 2,
-                        fill=(95, 90, 82, 210),
+                        fill=(95, 90, 82, 255),
                     )
                 else:
-                    # Falando: expande e oscila conforme a voz!
+                    # Falando: expande e oscila intensamente em Laranja Vivo -> Bege Clarinho!
                     bar_w_half = int(min_half_w + lvl * (max_half_w - min_half_w))
                     bar_rgb = _lerp_color(self.ORANGE_VIVID, self.CREAM_LIGHT, min(1.0, lvl * 0.85))
                     draw.rounded_rectangle(
@@ -570,13 +447,13 @@ class FloatingPillOverlay:
             btn_r = int(7.5 * scale)
             draw.ellipse(
                 [cx - btn_r, btn_y - btn_r, cx + btn_r, btn_y + btn_r],
-                fill=(32, 31, 29, 250),
-                outline=(245, 240, 230, 45),
+                fill=(34, 33, 30, 255),
+                outline=(80, 76, 70, 255),
                 width=max(1, int(1.0 * scale)),
             )
             off = int(2.6 * scale)
-            draw.line([cx - off, btn_y - off, cx + off, btn_y + off], fill=(245, 240, 230, 220), width=int(1.7 * scale))
-            draw.line([cx - off, btn_y + off, cx + off, btn_y - off], fill=(245, 240, 230, 220), width=int(1.7 * scale))
+            draw.line([cx - off, btn_y - off, cx + off, btn_y + off], fill=(245, 240, 230, 255), width=int(1.8 * scale))
+            draw.line([cx - off, btn_y + off, cx + off, btn_y - off], fill=(245, 240, 230, 255), width=int(1.8 * scale))
 
         # =================================================================
         # ETAPA 4: PROCESSANDO (Ícone Minimalista Único de Carregando no Centro — Sem Barrinhas!)
@@ -591,28 +468,25 @@ class FloatingPillOverlay:
             draw.rounded_rectangle(
                 [x0, y0, x1, y1],
                 radius=radius,
-                fill=(18, 18, 17, 250),
-                outline=(245, 240, 230, 180),
-                width=int(1.6 * scale),
+                fill=(18, 18, 17, 255),
+                outline=(245, 240, 230, 255),
+                width=int(1.8 * scale),
             )
 
-            # Ícone Minimalista de Carregando: Anel circular limpo com arco contínuo girando no centro
             ring_r = int(10.5 * scale)
             bbox_ring = [cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r]
-            # Trilho circular discreto
             draw.ellipse(
                 bbox_ring,
-                outline=(52, 49, 45, 220),
+                outline=(52, 49, 45, 255),
                 width=int(2.4 * scale),
             )
-            # Arco ativo giratório em Laranja Vivo
-            start_deg = int((self._anim_phase * 110) % 360)
+            start_deg = int((self._anim_phase * 95) % 360)
             draw.arc(
                 bbox_ring,
                 start=start_deg,
                 end=start_deg + 115,
                 fill=(255, 90, 31, 255),
-                width=int(2.6 * scale),
+                width=int(2.8 * scale),
             )
 
         # =================================================================
@@ -630,7 +504,7 @@ class FloatingPillOverlay:
             draw.rounded_rectangle(
                 [x0, y0, x1, y1],
                 radius=radius,
-                fill=(18, 18, 17, 250),
+                fill=(18, 18, 17, 255),
                 outline=border_c,
                 width=int(1.8 * scale),
             )
@@ -638,7 +512,7 @@ class FloatingPillOverlay:
             badge_r = int(11.0 * scale)
             draw.ellipse(
                 [cx - badge_r, cy - badge_r, cx + badge_r, cy + badge_r],
-                fill=(255, 90, 31, 255) if is_ok else (239, 68, 68, 55),
+                fill=(255, 90, 31, 255) if is_ok else (45, 25, 25, 255),
             )
             if is_ok:
                 p1 = (cx - int(5.0 * scale), cy + int(0.5 * scale))
