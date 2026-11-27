@@ -44,6 +44,8 @@ from platform_adapter import (
     open_folder_cross_platform,
     configure_startup_cross_platform,
 )
+import nexnote_bridge
+from nexnote_ui import open_nexnote_login
 from licensing import (
     is_activated,
     activate_license,
@@ -92,6 +94,7 @@ class NexFlowApp:
         self.transcriber = HybridTranscriber(on_status_change=self._on_transcriber_status)
         self._is_processing = False
         self._target_hwnd: int = 0
+        self._note_mode = False  # Alt + N: o ditado vira nota no NexNote
 
         self._setup_main_window()
         self._build_functional_minimalist_ui()
@@ -123,8 +126,12 @@ class NexFlowApp:
             on_toggle_audio_recording=self._on_toggle_audio_recording,
             on_silent_abort=self._on_hotkey_silent_abort,
             initial_tool_enabled=True,
+            on_toggle_note=self._on_toggle_note_recording,
         )
         self.hotkey_listener.start()
+
+        # Notas que ficaram na fila (sem internet) sobem ao abrir o NexFlow.
+        threading.Thread(target=self._flush_nexnote_outbox, daemon=True).start()
 
         if self.config.get("engine_mode", "hybrid") in ("hybrid", "local"):
             self.transcriber.preload_local_model_async(
@@ -145,9 +152,9 @@ class NexFlowApp:
 
     def _setup_main_window(self) -> None:
         self.root.title(APP_NAME)
-        w, h = 560, 620
+        w, h = 560, 690  # +70 px para o cartão do NexNote em Configurações
         self.root.geometry(f"{w}x{h}")
-        self.root.minsize(520, 580)
+        self.root.minsize(520, 650)
         self.root.configure(bg=self.BG_MAIN)
 
         try:
@@ -745,6 +752,32 @@ class NexFlowApp:
         self.cmb_mic.pack(side="left", fill="x", expand=True)
         self.cmb_mic.bind("<<ComboboxSelected>>", self._on_mic_selected)
 
+        # NEXNOTE (ALT + N): o ditado vira nota na sua conta
+        card_nn = tk.Frame(
+            self.tab_settings, bg=self.BG_CARD, padx=14, pady=8, highlightthickness=1, highlightbackground=self.BORDER_COL
+        )
+        card_nn.pack(fill="x", pady=(0, 8))
+        tk.Label(card_nn, text="📝 NEXNOTE · ALT + N SALVA O QUE VOCÊ FALAR COMO NOTA", font=("Segoe UI Semibold", 8), fg=self.ACCENT, bg=self.BG_CARD).pack(anchor="w", pady=(0, 4))
+        nn_row = tk.Frame(card_nn, bg=self.BG_CARD)
+        nn_row.pack(fill="x")
+        self.lbl_nexnote_status = tk.Label(nn_row, text="", font=("Segoe UI", 8), fg=self.CREAM, bg=self.BG_CARD, anchor="w")
+        self.lbl_nexnote_status.pack(side="left", fill="x", expand=True)
+        self.btn_nexnote = tk.Button(
+            nn_row,
+            text="Conectar",
+            font=("Segoe UI Semibold", 8),
+            bg=self.BG_INPUT,
+            fg=self.ACCENT,
+            activebackground=self.ACCENT,
+            bd=0,
+            padx=10,
+            pady=3,
+            cursor="hand2",
+            command=self._on_nexnote_button,
+        )
+        self.btn_nexnote.pack(side="right")
+        self._refresh_nexnote_card()
+
         # 2. PASTA DE DESTINO DOS ÁUDIOS (ALT + A)
         card_folder = tk.Frame(
             self.tab_settings, bg=self.BG_CARD, padx=14, pady=10, highlightthickness=1, highlightbackground=self.BORDER_COL
@@ -1031,6 +1064,9 @@ class NexFlowApp:
 
     # --- FLUXO DE GRAVAÇÃO E TRANSCRIÇÃO (DITADO & MODO PROMPT) ---
     def _on_hotkey_start(self, submode: str) -> None:
+        if self._note_mode:
+            self.hotkey_listener.notify_recording_stopped_externally()
+            return
         if not is_activated():
             self.hotkey_listener.notify_recording_stopped_externally()
             self.root.after(0, self.show_activation_dialog)
@@ -1053,17 +1089,24 @@ class NexFlowApp:
         self.root.after(0, lambda: self.pill.set_state("recording_locked"))
 
     def _on_hotkey_cancel(self) -> None:
+        if self._note_mode:
+            return
         self.recorder.cancel()
         play_sound_cue("cancel", enabled=self.config.get("sound_feedback", True))
         self.root.after(0, lambda: self.pill.set_state("cancelled", "✕ Cancelado", auto_revert_s=0.9))
 
     def _on_hotkey_silent_abort(self) -> None:
+        if self._note_mode:
+            return
         self.recorder.cancel()
         self.root.after(0, lambda: self.pill.set_state("idle"))
 
     def _trigger_stop_from_ui(self) -> None:
         if getattr(self, "_is_recording_audio", False):
             self._stop_audio_file_recording()
+            return
+        if self._note_mode:
+            self._finish_note_recording()
             return
         self.hotkey_listener.notify_recording_stopped_externally()
         self._on_hotkey_stop()
@@ -1072,10 +1115,16 @@ class NexFlowApp:
         if getattr(self, "_is_recording_audio", False):
             self._cancel_audio_file_recording()
             return
+        if self._note_mode:
+            self._cancel_note_recording()
+            return
         self.hotkey_listener.notify_recording_stopped_externally()
         self._on_hotkey_cancel()
 
     def _on_hotkey_stop(self) -> None:
+        if self._note_mode:
+            self.hotkey_listener.notify_recording_stopped_externally()
+            return
         if not self.recorder.is_recording or self._is_processing:
             self.hotkey_listener.notify_recording_stopped_externally()
             return
@@ -1128,6 +1177,127 @@ class NexFlowApp:
                 self._is_processing = False
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    # --- NOTA NO NEXNOTE (ALT + N) ---
+    def _on_toggle_note_recording(self) -> None:
+        if not is_activated():
+            self.root.after(0, self.show_activation_dialog)
+            return
+        if self._note_mode:
+            self._finish_note_recording()
+            return
+        if getattr(self, "_is_recording_audio", False) or self._is_processing or self.recorder.is_recording:
+            return
+        if not nexnote_bridge.is_connected(self.config):
+            def _ask_login():
+                self.pill.set_state("cancelled", "Conecte o NexNote", auto_revert_s=1.8)
+                self.show_main_window()
+                self._switch_tab("settings")
+            self.root.after(0, _ask_login)
+            return
+
+        self._note_mode = True
+        mic_id = self.config.get("mic_device_id", -1)
+        self.recorder.start(device_id=mic_id, allow_auto_silence_stop=False, sample_rate=16000)
+        play_sound_cue("start", enabled=self.config.get("sound_feedback", True))
+        self.root.after(0, lambda: self.pill.set_state("recording_locked", "Nota"))
+
+    def _cancel_note_recording(self) -> None:
+        self._note_mode = False
+        self.recorder.cancel()
+        play_sound_cue("cancel", enabled=self.config.get("sound_feedback", True))
+        self.root.after(0, lambda: self.pill.set_state("cancelled", "✕ Cancelado", auto_revert_s=0.9))
+
+    def _finish_note_recording(self) -> None:
+        if not self._note_mode or not self.recorder.is_recording or self._is_processing:
+            return
+        self._note_mode = False
+        self._is_processing = True
+        play_sound_cue("stop", enabled=self.config.get("sound_feedback", True))
+        audio_f32, wav_bytes, duration_s = self.recorder.stop()
+        self.root.after(0, lambda: self.pill.set_state("processing", "Salvando nota..."))
+
+        # A nota é o que você falou, limpo; o Modo Prompt não se aplica aqui.
+        note_config = dict(self.config)
+        if note_config.get("cleanup_level") == "prompt_mode":
+            note_config["cleanup_level"] = "smart_ai"
+
+        def _worker():
+            try:
+                raw_text, final_text, engine_used = self.transcriber.process_audio(
+                    audio_float32=audio_f32,
+                    wav_bytes=wav_bytes,
+                    duration_s=duration_s,
+                    config=note_config,
+                    on_stage=lambda st: self.root.after(0, lambda: self.pill.set_state("processing", st)),
+                )
+                if not final_text:
+                    self.root.after(0, lambda: self.pill.set_state("cancelled", "Sem fala", auto_revert_s=0.9))
+                    return
+
+                status, msg = nexnote_bridge.save_note(final_text, duration_s, self.config)
+                self.history = add_history_entry(raw_text, final_text, duration_s, engine_used)
+                if status == "sent":
+                    play_sound_cue("done", enabled=self.config.get("sound_feedback", True))
+
+                def _upd_ui():
+                    if status == "sent":
+                        self.pill.set_state("done", msg, auto_revert_s=1.4)
+                    else:
+                        self.pill.set_state("cancelled", msg, auto_revert_s=2.2)
+                    if hasattr(self, "txt_preview"):
+                        self.txt_preview.delete("1.0", "end")
+                        self.txt_preview.insert("1.0", final_text)
+                    self._refresh_nexnote_card()
+
+                self.root.after(0, _upd_ui)
+            except Exception as e:
+                print(f"[NexNote] Erro ao salvar a nota: {e}")
+                self.root.after(0, lambda: self.pill.set_state("cancelled", "Erro", auto_revert_s=1.4))
+            finally:
+                self._is_processing = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _flush_nexnote_outbox(self) -> None:
+        try:
+            sent = nexnote_bridge.flush_outbox(self.config)
+            if sent:
+                print(f"[NexNote] {sent} nota(s) da fila enviadas.")
+        except Exception as e:
+            print(f"[NexNote] Fila: {e}")
+        self.root.after(0, self._refresh_nexnote_card)
+
+    def _refresh_nexnote_card(self) -> None:
+        if not hasattr(self, "lbl_nexnote_status"):
+            return
+        if nexnote_bridge.is_connected(self.config):
+            txt = f"Conectado: {self.config.get('nexnote_email', '')}"
+            btn = "Sair"
+        else:
+            txt = "Desconectado. Entre com a conta do NexNote."
+            btn = "Conectar"
+        pending = nexnote_bridge.pending_count()
+        if pending:
+            txt += f"  ·  {pending} na fila"
+        self.lbl_nexnote_status.configure(text=txt)
+        self.btn_nexnote.configure(text=btn)
+
+    def _on_nexnote_button(self) -> None:
+        if nexnote_bridge.is_connected(self.config):
+            def _bg_logout():
+                nexnote_bridge.logout(self.config)
+                save_config(self.config)
+                self.root.after(0, self._refresh_nexnote_card)
+            threading.Thread(target=_bg_logout, daemon=True).start()
+            return
+
+        def _on_logged_in():
+            save_config(self.config)
+            self._refresh_nexnote_card()
+            threading.Thread(target=self._flush_nexnote_outbox, daemon=True).start()
+
+        open_nexnote_login(self.root, self.config, on_success=_on_logged_in, palette=self)
 
     # --- GRAVADOR STUDIO (ALT + A) ---
     def _on_toggle_audio_recording(self) -> None:

@@ -41,6 +41,12 @@ Com apenas um toque de tecla, sua fala é capturada, transcrita e refinada por m
   `Vídeos/Conteúdos/áudios/` com nomeação cronológica organizada (`REC_YYYYMMDD_HHMMSS.wav`).
 - Uma notificação sutil com botão direto para abrir a pasta garante fluxo de trabalho ágil para Premiere, DaVinci Resolve, CapCut e Audacity.
 
+### 📝 Notas no NexNote (`Alt + N`)
+- Aperte `Alt + N`, fale e aperte `Alt + N` de novo (ou clique na pílula). O texto, já limpo, vira nota na sua conta do NexNote e aparece no celular, no tablet e no site.
+- Para conectar: Configurações → cartão **NexNote** → **Conectar** → e-mail e senha da conta do NexNote. A senha não fica guardada, só o token da sessão (no `config.json`).
+- Sem internet, a nota espera em `nexnote_outbox.json` e sobe sozinha na próxima nota ou quando o NexFlow abrir.
+- O ditado no cursor (`Ctrl`) e o gravador (`Alt + A`) continuam iguais.
+
 ### 🎨 3. UI Premium & Pílula Flutuante Vertical
 - Interface inspirada no design minimalista da Apple Store e Dark Obsidian.
 - **Pílula Flutuante Vertical**: Posicionada discretamente no canto da tela, sem roubar o foco da janela ativa.

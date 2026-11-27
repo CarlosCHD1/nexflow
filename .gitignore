@@ -2,6 +2,7 @@
 config.json
 history.json
 audio_recordings.json
+nexnote_outbox.json
 license.dat
 *.log
 wisprflow.log
