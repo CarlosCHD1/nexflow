@@ -8,9 +8,9 @@ echo.
 
 cd /d "%~dp0"
 
-echo [1/3] Verificando dependências de build (PyInstaller, Pillow)...
+echo [1/3] Verificando dependências de build (PyInstaller, Pillow, NumPy)...
 python -m pip install --upgrade pip
-python -m pip install pillow pyinstaller
+python -m pip install pillow numpy pyinstaller
 
 echo.
 echo [2/3] Escolha o formato de compilação:
@@ -29,13 +29,18 @@ if "%OPTION%"=="2" (
         --add-data "config.example.json;." ^
         --hidden-import "PIL" ^
         --hidden-import "PIL.Image" ^
+        --hidden-import "PIL.ImageDraw" ^
+        --hidden-import "PIL.ImageFont" ^
         --hidden-import "PIL.ImageTk" ^
+        --hidden-import "numpy" ^
         --hidden-import "licensing" ^
         --hidden-import "platform_adapter" ^
         --hidden-import "audio_recorder" ^
         --hidden-import "transcriber" ^
         --hidden-import "floating_pill" ^
         --hidden-import "win32_utils" ^
+        --hidden-import "nexnote_bridge" ^
+        --hidden-import "nexnote_ui" ^
         app.py
 ) else (
     echo.
@@ -48,13 +53,18 @@ if "%OPTION%"=="2" (
         --add-data "config.example.json;." ^
         --hidden-import "PIL" ^
         --hidden-import "PIL.Image" ^
+        --hidden-import "PIL.ImageDraw" ^
+        --hidden-import "PIL.ImageFont" ^
         --hidden-import "PIL.ImageTk" ^
+        --hidden-import "numpy" ^
         --hidden-import "licensing" ^
         --hidden-import "platform_adapter" ^
         --hidden-import "audio_recorder" ^
         --hidden-import "transcriber" ^
         --hidden-import "floating_pill" ^
         --hidden-import "win32_utils" ^
+        --hidden-import "nexnote_bridge" ^
+        --hidden-import "nexnote_ui" ^
         app.py
 )
 

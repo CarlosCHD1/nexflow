@@ -1095,6 +1095,8 @@ class NexFlowApp:
             return
         if self._note_mode:
             self.hotkey_listener.notify_recording_stopped_externally()
+            if self.recorder.get_duration() > 0.45:
+                self._finish_note_recording()
             return
         if not is_activated():
             self.hotkey_listener.notify_recording_stopped_externally()
@@ -1124,6 +1126,7 @@ class NexFlowApp:
             self._cancel_audio_file_recording()
             return
         if self._note_mode:
+            self._cancel_note_recording()
             return
         self.recorder.cancel()
         play_sound_cue("cancel", enabled=self.config.get("sound_feedback", True))
@@ -1163,6 +1166,8 @@ class NexFlowApp:
             return
         if self._note_mode:
             self.hotkey_listener.notify_recording_stopped_externally()
+            if self.recorder.get_duration() > 0.45:
+                self._finish_note_recording()
             return
         if not self.recorder.is_recording or self._is_processing:
             self.hotkey_listener.notify_recording_stopped_externally()

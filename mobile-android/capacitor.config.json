@@ -1,0 +1,12 @@
+{
+  "appId": "br.com.nexbrand.nexflow",
+  "appName": "NexFlow",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "backgroundColor": "#121211",
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}

@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#121211" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>NexFlow — Ditado IA, Modo Prompt & Gravador Studio</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="icons/icon-192.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- TOPO: LOGO + STATUS + PÍLULA INTERATIVA + ÍCONE ⚙️ -->
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-dot"></span>
+        <h1 class="brand-title">NexFlow</h1>
+        <span id="statusBadge" class="status-badge">● Pronto</span>
+      </div>
+      <div class="topbar-actions">
+        <button id="btnTopNote" class="icon-btn" title="Gravar Nota para o NexNote">📝 Nota</button>
+        <button id="btnTopGear" class="icon-btn" title="Configurações">⚙️</button>
+      </div>
+    </header>
+
+    <!-- LAYOUT ADAPTATIVO (1 Coluna no Celular / Split-View 2 Colunas no Tablet) -->
+    <main class="workspace-grid">
+      <!-- COLUNA ESQUERDA NO TABLET / TOPO NO CELULAR: PÍLULA DE VOZ 5 ETAPAS + CONTROLE PRINCIPAL -->
+      <section class="voice-stage-card">
+        <div class="pill-wrapper">
+          <!-- Pílula Nexbrand 5 Etapas -->
+          <div id="voicePill" class="nex-pill state-idle" role="button" tabindex="0" aria-label="Iniciar ou parar gravação de voz">
+            <div class="pill-top-orb">
+              <span class="rec-orb"></span>
+              <span id="pillTimer" class="pill-timer">0s</span>
+            </div>
+
+            <!-- Centro: 9 Barrinhas de Voz / Anel Minimalista de Carregando / Check ✓ -->
+            <div id="pillBarsContainer" class="pill-bars">
+              <div class="v-bar"></div>
+              <div class="v-bar"></div>
+              <div class="v-bar"></div>
+              <div class="v-bar"></div>
+              <div class="v-bar"></div>
+              <div class="v-bar"></div>
+              <div class="v-bar"></div>
+              <div class="v-bar"></div>
+              <div class="v-bar"></div>
+            </div>
+
+            <div id="pillSpinner" class="pill-spinner hidden">
+              <div class="minimal-ring"></div>
+            </div>
+
+            <div id="pillDoneIcon" class="pill-done hidden">✓</div>
+
+            <button id="btnPillCancel" class="pill-cancel-btn hidden" title="Cancelar">✕</button>
+          </div>
+
+          <div class="voice-controls-col">
+            <p id="stageHeadline" class="stage-headline">Toque para falar</p>
+            <p id="stageSubtext" class="stage-subtext">Ditado fiel sem comer palavras ou comece falando "Modo prompt..."</p>
+            <div class="primary-mic-actions">
+              <button id="btnMainMic" class="btn-primary-orange">🎙️ Falar Agora</button>
+              <button id="btnQuickPrompt" class="btn-secondary-graphite">🧠 Modo Prompt</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- COLUNA DIREITA NO TABLET / CORPO NO CELULAR: ABAS FUNCIONAIS -->
+      <section class="tabs-column">
+        <nav class="nav-tabs" aria-label="Modos do NexFlow">
+          <button class="tab-btn active" data-tab="dictation">✍️ Ditado IA</button>
+          <button class="tab-btn" data-tab="prompt">🧠 Modo Prompt</button>
+          <button class="tab-btn" data-tab="audios">🎧 Áudios</button>
+          <button class="tab-btn" data-tab="settings">⚙️ Config</button>
+        </nav>
+
+        <!-- ABA 1: DITADO IA -->
+        <div id="tab-dictation" class="tab-panel active">
+          <div class="card">
+            <div class="card-header-row">
+              <span class="section-tag">TEXTO TRANSCRITO / EDITOR</span>
+              <div class="mini-actions">
+                <button id="btnCopyText" class="chip-btn accent">📋 Copiar</button>
+                <button id="btnShareText" class="chip-btn">📤 Compartilhar</button>
+                <button id="btnSendNexNote" class="chip-btn">📝 NexNote</button>
+                <button id="btnClearText" class="chip-btn muted">Limpar</button>
+              </div>
+            </div>
+            <textarea id="txtOutput" class="output-textarea" rows="5" placeholder="Toque em '🎙️ Falar Agora' (ou na pílula) e comece a falar. O texto revisado aparece aqui e já vai para a área de transferência..."></textarea>
+            <div id="engineUsedBar" class="engine-used-bar">Motor pronto • Fidelidade 100%</div>
+          </div>
+
+          <div class="card">
+            <span class="section-tag">MODO DE ENTREGA DO DITADO</span>
+            <div class="submode-list">
+              <button class="submode-card active" data-cleanup="smart_ai">
+                <div class="submode-title">⚡ Revisão Inteligente IA (Recomendado)</div>
+                <div class="submode-desc">Mantém 100% das suas palavras, pontua com precisão e remove apenas 'ééé'/'hum'.</div>
+              </button>
+              <button class="submode-card" data-cleanup="clean_fillers">
+                <div class="submode-title">✨ Limpeza Instantânea Local (0ms)</div>
+                <div class="submode-desc">Sem LLM na nuvem: apenas pontua o final e remove palavras gaguejadas repetidas.</div>
+              </button>
+              <button class="submode-card" data-cleanup="raw">
+                <div class="submode-title">🎙️ Transcrição Literal Bruta</div>
+                <div class="submode-desc">Entrega exatamente o texto cru captado pelo Whisper, sem filtro.</div>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- ABA 2: MODO PROMPT -->
+        <div id="tab-prompt" class="tab-panel">
+          <div class="card">
+            <h2 class="card-title-orange">🧠 Modo Prompt — Arquiteto de Prompts por Voz</h2>
+            <p class="card-desc">Fale sua ideia naturalmente e o NexFlow transforma seu pensamento em um Prompt Estruturado completo (Objetivo, Papel do Especialista, Requisitos e Formato) pronto para colar no ChatGPT, Claude ou Gemini.</p>
+
+            <div class="voice-tip-box">
+              <div class="tip-title">🎙️ COMANDO DE VOZ AUTOMÁTICO (Funciona sempre!):</div>
+              <div class="tip-body">Basta começar qualquer fala dizendo: <strong>"Modo prompt, crie um aplicativo..."</strong> que o sistema estrutura o prompt na hora!</div>
+            </div>
+
+            <button id="btnTogglePromptContinuous" class="btn-toggle-prompt">🎯 Ativar Modo Prompt Contínuo (Para todas as falas)</button>
+
+            <label class="field-label" for="selPromptStyle">ESTILO DE ESTRUTURAÇÃO DO PROMPT</label>
+            <select id="selPromptStyle" class="nex-select">
+              <option value="general">Prompt Mestre Geral (Objetivo + Papel + Requisitos + Formato)</option>
+              <option value="code">Engenharia de Código & UI/UX (Arquitetura + Regras Técnicas)</option>
+              <option value="creative">Direção Criativa, Copywriting & Vídeo/Imagem IA</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- ABA 3: GRAVADOR STUDIO (WAV 48kHz) -->
+        <div id="tab-audios" class="tab-panel">
+          <div class="card">
+            <h2 class="card-title">🎧 Gravador de Áudio Studio (WAV 48 kHz)</h2>
+            <p class="card-desc">Grave áudios em formato WAV 16-bit PCM de alta fidelidade direto no celular ou tablet para ouvir, baixar ou compartilhar.</p>
+
+            <div id="audioSaveStatus" class="audio-status-banner">● Pronto para gravar em WAV 48 kHz</div>
+
+            <div class="audio-action-row">
+              <button id="btnRecordStudioAudio" class="btn-primary-orange full">⏺ Gravar Áudio Studio</button>
+            </div>
+
+            <span class="section-tag">ÁUDIOS GRAVADOS NESTE DISPOSITIVO</span>
+            <div id="studioAudiosList" class="audio-list">
+              <div class="empty-list-msg">Nenhum áudio gravado ainda. Toque em "Gravar Áudio Studio" acima.</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ABA 4: ⚙️ CONFIGURAÇÕES (APIs, Modelos & NexNote) -->
+        <div id="tab-settings" class="tab-panel">
+          <div class="card">
+            <span class="section-tag">📝 CONTA NEXNOTE (SINCRONIZAÇÃO DE NOTAS)</span>
+            <p id="nexnoteStatusText" class="card-desc">Conecte sua conta NexNote para enviar notas por voz com 1 toque do celular, tablet ou PC.</p>
+            <div id="nexnoteLoginBox" class="form-stack">
+              <input id="inpNexnoteEmail" type="email" class="nex-input" placeholder="E-mail da sua conta NexNote" />
+              <input id="inpNexnotePass" type="password" class="nex-input" placeholder="Senha do NexNote" />
+              <div class="row-gap">
+                <button id="btnNexnoteLogin" class="btn-primary-orange">Conectar ao NexNote</button>
+                <button id="btnNexnoteLogout" class="btn-secondary-graphite hidden">Sair da Conta</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <span class="section-tag">🧠 ROTEADOR INTELIGENTE DE IA & CHAVES DE API</span>
+            <p class="card-desc">Intercala modelos gratuitos inteligentes primeiro (OpenRouter :free + Groq) e usa DeepSeek, Gemini ou ChatGPT como retaguarda.</p>
+
+            <label class="field-label" for="selAiRoute">Modo de Roteamento de IA</label>
+            <select id="selAiRoute" class="nex-select">
+              <option value="auto_rotate">🔄 Intercalar Gratuitos (OpenRouter Free + Groq) -> Fallback Robustos</option>
+              <option value="free_only">🆓 Apenas Modelos Gratuitos (OpenRouter :free + Groq)</option>
+              <option value="deepseek_first">🧠 Priorizar DeepSeek V3 (deepseek-chat)</option>
+              <option value="gemini_first">✨ Priorizar Google Gemini (gemini-2.5-flash)</option>
+              <option value="openai_first">🤖 Priorizar OpenAI ChatGPT (gpt-4o-mini)</option>
+            </select>
+
+            <label class="field-label" for="selOrModel">Modelo Gratuito OpenRouter Preferido</label>
+            <select id="selOrModel" class="nex-select">
+              <option value="auto">Automático (Intercalar DeepSeek V3 Free + Qwen 3 + Gemini + Llama 3.3)</option>
+              <option value="deepseek/deepseek-chat-v3-0324:free">deepseek/deepseek-chat-v3-0324:free</option>
+              <option value="qwen/qwen3-235b-a22b:free">qwen/qwen3-235b-a22b:free</option>
+              <option value="google/gemini-2.0-flash-exp:free">google/gemini-2.0-flash-exp:free</option>
+              <option value="meta-llama/llama-3.3-70b-instruct:free">meta-llama/llama-3.3-70b-instruct:free</option>
+            </select>
+
+            <div class="api-inputs-stack">
+              <label class="field-label">Groq Cloud API Key (Whisper Turbo STT + Qwen Free)</label>
+              <input id="inpGroqKey" type="password" class="nex-input" placeholder="gsk_..." />
+
+              <label class="field-label">OpenRouter API Key (Modelos Gratuitos :free)</label>
+              <input id="inpOpenRouterKey" type="password" class="nex-input" placeholder="sk-or-v1-..." />
+
+              <label class="field-label">DeepSeek API Key (DeepSeek V3 Robusto)</label>
+              <input id="inpDeepSeekKey" type="password" class="nex-input" placeholder="sk-..." />
+
+              <label class="field-label">Google Gemini API Key (Gemini 2.5 Flash)</label>
+              <input id="inpGeminiKey" type="password" class="nex-input" placeholder="AIza..." />
+
+              <label class="field-label">OpenAI (ChatGPT) API Key (GPT-4o-mini)</label>
+              <input id="inpOpenAiKey" type="password" class="nex-input" placeholder="sk-proj-..." />
+            </div>
+
+            <button id="btnSaveSettings" class="btn-primary-orange full mt-12">💾 Salvar Todas as Configurações</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

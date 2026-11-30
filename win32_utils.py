@@ -763,6 +763,9 @@ class GlobalHotkeyListener:
                             or (user32.GetAsyncKeyState(VK_LMENU) & 0x8000)
                             or (user32.GetAsyncKeyState(VK_RMENU) & 0x8000)
                         )
+                        if is_up:
+                            # Solta a trava mesmo se o Alt já foi solto antes do A
+                            self._alt_a_latched = False
                         if alt_down:
                             if is_down and not self._alt_a_latched:
                                 self._alt_a_latched = True
@@ -771,8 +774,6 @@ class GlobalHotkeyListener:
                                         target=self.on_toggle_audio_recording,
                                         daemon=True,
                                     ).start()
-                            elif is_up:
-                                self._alt_a_latched = False
                             return 1
 
                     # Caso 4: Alt + N salva o ditado como nota no NexNote
