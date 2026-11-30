@@ -613,7 +613,19 @@ class NexFlowApp:
             bg=self.BG_CARD,
             justify="left",
         )
-        self.lbl_audio_folder_info.pack(anchor="w", pady=(4, 12))
+        self.lbl_audio_folder_info.pack(anchor="w", pady=(4, 6))
+
+        self.lbl_audio_save_status = tk.Label(
+            acard,
+            text="● Pronto para gravar em WAV 48 kHz (Clique em 'Gravar' ou aperte Alt + A)",
+            font=("Segoe UI Semibold", 8),
+            fg=self.ACCENT,
+            bg="#261C17",
+            padx=10,
+            pady=5,
+            anchor="w",
+        )
+        self.lbl_audio_save_status.pack(fill="x", pady=(0, 10))
 
         arow = tk.Frame(acard, bg=self.BG_CARD)
         arow.pack(fill="x", pady=(0, 12))
@@ -1026,8 +1038,19 @@ class NexFlowApp:
                     )
                 if is_rec:
                     dur = self.recorder.get_duration()
-                    mode_tag = "Prompt" if self.config.get("cleanup_level") == "prompt_mode" else "Ouvindo"
-                    self.lbl_status_pill.configure(text=f"● {mode_tag} ({dur:.1f}s)", fg=self.ACCENT)
+                    if getattr(self, "_is_recording_audio", False):
+                        self.lbl_status_pill.configure(text=f"🔴 Gravando Áudio ({dur:.1f}s)", fg=self.DANGER)
+                        if hasattr(self, "btn_rec_audio_ui"):
+                            self.btn_rec_audio_ui.configure(text=f"⏹ Parar e Salvar ({int(dur)}s)", bg=self.DANGER)
+                        if hasattr(self, "lbl_audio_save_status"):
+                            self.lbl_audio_save_status.configure(
+                                text=f"🔴 GRAVANDO ÁUDIO ({dur:.1f}s)... Clique em '⏹ Parar e Salvar' (ou Alt+A) para salvar na pasta!",
+                                fg="#FFFFFF",
+                                bg="#7F1D1D",
+                            )
+                    else:
+                        mode_tag = "Prompt" if self.config.get("cleanup_level") == "prompt_mode" else "Ouvindo"
+                        self.lbl_status_pill.configure(text=f"● {mode_tag} ({dur:.1f}s)", fg=self.ACCENT)
                 elif self._is_processing:
                     self.lbl_status_pill.configure(text="● Processando IA...", fg=self.CREAM)
                 else:
@@ -1064,6 +1087,12 @@ class NexFlowApp:
 
     # --- FLUXO DE GRAVAÇÃO E TRANSCRIÇÃO (DITADO & MODO PROMPT) ---
     def _on_hotkey_start(self, submode: str) -> None:
+        # Se estiver gravando áudio Studio (Alt+A / botão Gravar), apertar Control finaliza e salva o áudio!
+        if getattr(self, "_is_recording_audio", False):
+            self.hotkey_listener.notify_recording_stopped_externally()
+            if self.recorder.get_duration() > 0.45:
+                self._stop_audio_file_recording()
+            return
         if self._note_mode:
             self.hotkey_listener.notify_recording_stopped_externally()
             return
@@ -1085,10 +1114,15 @@ class NexFlowApp:
         self.root.after(0, lambda: self.pill.set_state(pill_state))
 
     def _on_hotkey_locked(self) -> None:
+        if getattr(self, "_is_recording_audio", False):
+            return
         self.recorder.auto_stop_on_silence = True
         self.root.after(0, lambda: self.pill.set_state("recording_locked"))
 
     def _on_hotkey_cancel(self) -> None:
+        if getattr(self, "_is_recording_audio", False):
+            self._cancel_audio_file_recording()
+            return
         if self._note_mode:
             return
         self.recorder.cancel()
@@ -1096,7 +1130,7 @@ class NexFlowApp:
         self.root.after(0, lambda: self.pill.set_state("cancelled", "✕ Cancelado", auto_revert_s=0.9))
 
     def _on_hotkey_silent_abort(self) -> None:
-        if self._note_mode:
+        if getattr(self, "_is_recording_audio", False) or self._note_mode:
             return
         self.recorder.cancel()
         self.root.after(0, lambda: self.pill.set_state("idle"))
@@ -1122,6 +1156,11 @@ class NexFlowApp:
         self._on_hotkey_cancel()
 
     def _on_hotkey_stop(self) -> None:
+        if getattr(self, "_is_recording_audio", False):
+            self.hotkey_listener.notify_recording_stopped_externally()
+            if self.recorder.get_duration() > 0.45:
+                self._stop_audio_file_recording()
+            return
         if self._note_mode:
             self.hotkey_listener.notify_recording_stopped_externally()
             return
@@ -1333,16 +1372,26 @@ class NexFlowApp:
         self.root.after(0, lambda: self._update_audio_btn_text(True))
 
     def _stop_audio_file_recording(self) -> None:
-        if not getattr(self, "_is_recording_audio", False) or not self.recorder.is_recording:
+        if not getattr(self, "_is_recording_audio", False):
             return
 
         self._is_recording_audio = False
         self.root.after(0, lambda: self._update_audio_btn_text(False))
+
+        if not self.recorder.is_recording:
+            return
+
         play_sound_cue("stop", enabled=self.config.get("sound_feedback", True))
 
         audio_f32, wav_bytes, duration_s = self.recorder.stop()
-        if duration_s < 0.35 or not wav_bytes:
-            self.root.after(0, lambda: self.pill.set_state("cancelled", "Muito curto", auto_revert_s=1.0))
+        if duration_s < 0.25 or not wav_bytes:
+            def _short_ui():
+                self.pill.set_state("cancelled", "Muito curto", auto_revert_s=1.0)
+                if hasattr(self, "lbl_audio_save_status"):
+                    self.lbl_audio_save_status.configure(
+                        text="⚠️ Gravação muito curta (< 0.3s) descartada.", fg=self.DANGER, bg="#261C17"
+                    )
+            self.root.after(0, _short_ui)
             return
 
         dest_folder = self._audio_rec_folder
@@ -1352,14 +1401,28 @@ class NexFlowApp:
             filename = f"Gravacao_{timestamp}.wav"
             out_file = dest_folder / filename
             out_file.write_bytes(wav_bytes)
+            self._last_saved_audio_path = out_file
 
             add_audio_recording_entry(filename=filename, filepath=str(out_file), duration_s=duration_s, size_bytes=len(wav_bytes))
             self.config["stats_audio_recordings_count"] = self.config.get("stats_audio_recordings_count", 0) + 1
             save_config(self.config)
 
             play_sound_cue("done", enabled=self.config.get("sound_feedback", True))
-            self.root.after(0, lambda: self.pill.set_state("done", "✓ Áudio Salvo!", auto_revert_s=1.8))
-            self.root.after(0, self._refresh_audio_list)
+
+            def _saved_ui():
+                self.pill.set_state("done", "✓ Áudio Salvo!", auto_revert_s=1.8)
+                self._refresh_audio_list()
+                if hasattr(self, "lst_audios") and self.lst_audios.size() > 0:
+                    self.lst_audios.selection_clear(0, "end")
+                    self.lst_audios.selection_set(0)
+                if hasattr(self, "lbl_audio_save_status"):
+                    self.lbl_audio_save_status.configure(
+                        text=f"✓ Salvo na pasta: {filename} ({duration_s:.1f}s)",
+                        fg="#34D399",
+                        bg="#064E3B",
+                    )
+
+            self.root.after(0, _saved_ui)
         except Exception as e:
             print(f"[Studio] Erro ao gravar: {e}")
             self.root.after(0, lambda: self.pill.set_state("cancelled", "Erro ao salvar", auto_revert_s=1.5))
@@ -1369,10 +1432,42 @@ class NexFlowApp:
         self.recorder.cancel()
         self.root.after(0, lambda: self._update_audio_btn_text(False))
         play_sound_cue("cancel", enabled=self.config.get("sound_feedback", True))
-        self.root.after(0, lambda: self.pill.set_state("cancelled", "✕ Descartado", auto_revert_s=1.0))
+        def _canc_ui():
+            self.pill.set_state("cancelled", "✕ Descartado", auto_revert_s=1.0)
+            if hasattr(self, "lbl_audio_save_status"):
+                self.lbl_audio_save_status.configure(
+                    text="● Gravação cancelada. Pronto para gravar.", fg=self.TEXT_SECONDARY, bg="#261C17"
+                )
+        self.root.after(0, _canc_ui)
 
     def _open_audios_folder(self) -> None:
         try:
+            # Se o usuário clicar em "Abrir Pasta de Gravações" enquanto ainda estava gravando,
+            # finaliza e salva o arquivo em disco PRIMEIRO para que ele já apareça na pasta!
+            if getattr(self, "_is_recording_audio", False) and self.recorder.is_recording:
+                self._stop_audio_file_recording()
+
+            self._audio_rec_folder.mkdir(parents=True, exist_ok=True)
+
+            # Localiza o áudio selecionado na lista ou o último áudio gravado para destacá-lo no Explorer
+            target_file = getattr(self, "_last_saved_audio_path", None)
+            if hasattr(self, "lst_audios"):
+                sel = self.lst_audios.curselection()
+                if sel and self.audio_history and sel[0] < len(self.audio_history):
+                    cand = Path(self.audio_history[sel[0]].get("filepath", ""))
+                    if cand.exists():
+                        target_file = cand
+
+            if (not target_file or not Path(target_file).exists()) and self.audio_history:
+                cand = Path(self.audio_history[0].get("filepath", ""))
+                if cand.exists():
+                    target_file = cand
+
+            if is_windows() and target_file and Path(target_file).exists():
+                import subprocess
+                subprocess.Popen(["explorer.exe", f"/select,{Path(target_file)}"])
+                return
+
             open_folder_cross_platform(str(self._audio_rec_folder))
         except Exception as e:
             messagebox.showerror("Erro", f"Não foi possível abrir a pasta:\n{e}")
